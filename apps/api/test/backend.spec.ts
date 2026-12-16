@@ -1,0 +1,289 @@
+/**
+ * Unit tests with mocked Prisma — run anywhere, no real Postgres needed.
+ * Covers: tenant isolation, receptionist RBAC, FREE plan cap, timetable clash,
+ * negative-marking grading + rank/percentile, fee partial collect + receipt, OTP flow.
+ */
+import { describe, expect, it, vi } from 'vitest';
+import { ForbiddenException, NotFoundException } from '@nestjs/common';
+import { Role } from '@coaching/shared';
+import { TenantGuard, RolesGuard } from '../src/common/guards';
+import { assertPlanCap } from '../src/common/scope';
+import { TimetableService } from '../src/timetable/timetable';
+import { gradeAnswers, rankAndPercentile } from '../src/tests/tests';
+import { BillingService, FeesService, verifyRazorpaySignature } from '../src/fees/fees';
+import { sniffUpload } from '../src/operations/operations';
+import { secretProblem } from '../src/common/env';
+import { AuthService } from '../src/auth/auth.service';
+import { sha256 } from '../src/common/helpers';
+import { createHmac } from 'crypto';
+
+// Refresh-token hashing requires a strong secret (no fallback, AUTH-20).
+process.env.JWT_ACCESS_SECRET = 'unit-test-access-secret-0123456789abcdef';
+process.env.JWT_REFRESH_SECRET = 'unit-test-refresh-secret-0123456789abcde';
+const realtime: any = { changed: vi.fn(), notifyUser: vi.fn(), disconnectUser: vi.fn() };
+const push: any = { removeUserSubscriptions: vi.fn(), sendToUsers: vi.fn() };
+const audit: any = { log: vi.fn() };
+const notifications: any = { notify: vi.fn(), notifyRoles: vi.fn(), parentsOf: vi.fn().mockResolvedValue([]) };
+const mail: any = { sendOtp: vi.fn(), sendGeneric: vi.fn() };
+const tenant = (role: Role, plan = 'FREE'): any => ({ instituteId: 'inst1', role, membershipId: 'm1', plan });
+const user: any = { id: 'u1', email: 'u@test.dev', name: 'User', isSuperAdmin: false };
+
+function ctxWith(req: any) {
+  return {
+    getHandler: () => ({}),
+    getClass: () => ({}),
+    switchToHttp: () => ({ getRequest: () => req }),
+  } as any;
+}
+
+describe('tenant isolation (TenantGuard)', () => {
+  it('404s when user is not a member of the requested institute (no leak)', async () => {
+    const prisma: any = {
+      institute: { findUnique: vi.fn().mockResolvedValue({ id: 'other', plan: 'FREE', status: 'ACTIVE' }) },
+      membership: { findUnique: vi.fn().mockResolvedValue(null) },
+    };
+    const guard = new TenantGuard({ getAllAndOverride: () => false } as any, prisma);
+    const req = { headers: { 'x-institute-id': 'other' }, user };
+    await expect(guard.canActivate(ctxWith(req))).rejects.toBeInstanceOf(NotFoundException);
+  });
+
+  it('allows a member and attaches role/plan to the request', async () => {
+    const prisma: any = {
+      institute: { findUnique: vi.fn().mockResolvedValue({ id: 'inst1', plan: 'PRO', status: 'ACTIVE', planExpiresAt: new Date(Date.now() + 864e5) }) },
+      membership: { findUnique: vi.fn().mockResolvedValue({ id: 'm1', role: 'TEACHER', status: 'ACTIVE' }) },
+    };
+    const guard = new TenantGuard({ getAllAndOverride: () => false } as any, prisma);
+    const req: any = { headers: { 'x-institute-id': 'inst1' }, user };
+    await expect(guard.canActivate(ctxWith(req))).resolves.toBe(true);
+    expect(req.tenant.role).toBe('TEACHER');
+    expect(req.tenant.plan).toBe('PRO');
+  });
+
+  it('lazily downgrades expired PRO to FREE', async () => {
+    const update = vi.fn().mockResolvedValue({});
+    const prisma: any = {
+      institute: {
+        findUnique: vi.fn().mockResolvedValue({ id: 'inst1', plan: 'PRO', status: 'ACTIVE', planExpiresAt: new Date(Date.now() - 864e5) }),
+        update,
+      },
+      membership: { findUnique: vi.fn().mockResolvedValue({ id: 'm1', role: 'OWNER', status: 'ACTIVE' }) },
+    };
+    const guard = new TenantGuard({ getAllAndOverride: () => false } as any, prisma);
+    const req: any = { headers: { 'x-institute-id': 'inst1' }, user };
+    await guard.canActivate(ctxWith(req));
+    expect(update).toHaveBeenCalledWith({ where: { id: 'inst1' }, data: { plan: 'FREE' } });
+    expect(req.tenant.plan).toBe('FREE');
+  });
+});
+
+describe('RBAC (RolesGuard) — receptionist restrictions', () => {
+  const guardFor = (roles: Role[]) => new RolesGuard({ getAllAndOverride: () => roles } as any);
+  it('forbids receptionist from admin-only actions (reports/discount approval/member delete/timetable write)', () => {
+    const guard = guardFor([Role.OWNER, Role.ADMIN]);
+    const req = { user, tenant: tenant(Role.RECEPTIONIST) };
+    expect(() => guard.canActivate(ctxWith(req))).toThrow(ForbiddenException);
+  });
+  it('forbids receptionist from offline marks (teacher/admin only)', () => {
+    const guard = guardFor([Role.OWNER, Role.ADMIN, Role.TEACHER]);
+    const req = { user, tenant: tenant(Role.RECEPTIONIST) };
+    expect(() => guard.canActivate(ctxWith(req))).toThrow(ForbiddenException);
+  });
+  it('allows receptionist for fee collection roles and admin for admin roles', () => {
+    expect(guardFor([Role.OWNER, Role.ADMIN, Role.RECEPTIONIST]).canActivate(
+      ctxWith({ user, tenant: tenant(Role.RECEPTIONIST) }),
+    )).toBe(true);
+    expect(guardFor([Role.OWNER, Role.ADMIN]).canActivate(
+      ctxWith({ user, tenant: tenant(Role.ADMIN) }),
+    )).toBe(true);
+  });
+});
+
+describe('FREE plan cap', () => {
+  it('throws 402 at 50 current students on FREE', async () => {
+    const prisma: any = { membership: { count: vi.fn().mockResolvedValue(50) } };
+    await expect(assertPlanCap(prisma, tenant(Role.OWNER, 'FREE'))).rejects.toMatchObject({ status: 402 });
+  });
+  it('allows the 50th student and any number on PRO', async () => {
+    const prisma49: any = { membership: { count: vi.fn().mockResolvedValue(49) } };
+    await expect(assertPlanCap(prisma49, tenant(Role.OWNER, 'FREE'))).resolves.toBeUndefined();
+    const prismaBig: any = { membership: { count: vi.fn().mockResolvedValue(500) } };
+    await expect(assertPlanCap(prismaBig, tenant(Role.OWNER, 'PRO'))).resolves.toBeUndefined();
+  });
+});
+
+describe('timetable clash detection', () => {
+  const existing = [
+    { id: 'e1', batchId: 'b1', teacherId: 't1', room: 'Room 101', dayOfWeek: 1, startTime: '07:00', endTime: '08:00' },
+  ];
+  const svc = new TimetableService(
+    { timetableEntry: { findMany: vi.fn().mockResolvedValue(existing) } } as any, realtime, audit,
+  );
+  const base = { batchId: 'b2', teacherId: 't2', room: 'Room 102', dayOfWeek: 1, startTime: '07:30', endTime: '08:30' };
+  it('409 on teacher clash', async () => {
+    await expect(svc.assertNoClash(tenant(Role.ADMIN), { ...base, teacherId: 't1' })).rejects.toMatchObject({ status: 409 });
+  });
+  it('409 on room clash (case-insensitive)', async () => {
+    await expect(svc.assertNoClash(tenant(Role.ADMIN), { ...base, room: 'room 101' })).rejects.toMatchObject({ status: 409 });
+  });
+  it('409 on batch clash', async () => {
+    await expect(svc.assertNoClash(tenant(Role.ADMIN), { ...base, batchId: 'b1' })).rejects.toMatchObject({ status: 409 });
+  });
+  it('allows back-to-back (touching) slots and different days', async () => {
+    await expect(svc.assertNoClash(tenant(Role.ADMIN), { ...base, batchId: 'b1', teacherId: 't1', room: 'Room 101', startTime: '08:00', endTime: '09:00' })).resolves.toBeUndefined();
+  });
+});
+
+describe('test grading: negative marking + rank/percentile', () => {
+  const questions = [
+    { id: 'q1', correctIndex: 1 }, { id: 'q2', correctIndex: 2 },
+    { id: 'q3', correctIndex: 0 }, { id: 'q4', correctIndex: 3 },
+  ];
+  it('scores +4 correct, -1 wrong, 0 skipped', () => {
+    const g = gradeAnswers(questions, [
+      { questionId: 'q1', selectedIndex: 1 },
+      { questionId: 'q2', selectedIndex: 0 },
+      { questionId: 'q3', selectedIndex: null },
+      // q4 unanswered
+    ], 4, 1);
+    expect(g).toMatchObject({ score: 3, maxScore: 16, correct: 1, wrong: 1, skipped: 2 });
+  });
+  it('can go negative', () => {
+    const g = gradeAnswers(questions, questions.map((q) => ({ questionId: q.id, selectedIndex: (q.correctIndex + 1) % 4 })), 4, 1);
+    expect(g.score).toBe(-4);
+  });
+  it('computes rank (ties share rank) and percentile', () => {
+    expect(rankAndPercentile([16, 12, 12, 3], 12)).toEqual({ rank: 2, percentile: 33.33, totalAttempts: 4 });
+    expect(rankAndPercentile([16, 12, 3], 16).rank).toBe(1);
+    expect(rankAndPercentile([5], 5)).toEqual({ rank: 1, percentile: 100, totalAttempts: 1 });
+  });
+});
+
+describe('fee collection: partial payment + receipt', () => {
+  function feesSvc(inst: any) {
+    const tx = {
+      $queryRaw: vi.fn().mockResolvedValue([{ id: 'i1' }]),
+      $executeRaw: vi.fn().mockResolvedValue(1),
+      feeInstallment: {
+        findFirst: vi.fn().mockResolvedValue(inst),
+        update: vi.fn().mockImplementation(({ data }: any) => Promise.resolve({ ...inst, ...data })),
+      },
+      payment: { create: vi.fn().mockImplementation(({ data }: any) => Promise.resolve({ id: 'p1', ...data })) },
+    };
+    const prisma: any = {
+      $transaction: (fn: any) => fn(tx),
+      user: { findUnique: vi.fn().mockResolvedValue({ id: 's1', name: 'Student', email: 's@test.dev' }) },
+      parentChild: { findMany: vi.fn().mockResolvedValue([]) },
+    };
+    return { svc: new FeesService(prisma, realtime, audit, notifications, mail), tx };
+  }
+  it('partial collect creates payment with receipt number and PARTIALLY_PAID status', async () => {
+    const { svc } = feesSvc({ id: 'i1', instituteId: 'inst1', studentId: 's1', amount: 10000, paidAmount: 4000 });
+    const out = await svc.collect(tenant(Role.RECEPTIONIST), user, 'i1', { amount: 2500, method: 'UPI' as any });
+    expect(out.payment.receiptNo).toMatch(/^RCPT-\d{4}-/);
+    expect(out.installment).toMatchObject({ paidAmount: 6500, status: 'PARTIALLY_PAID' });
+    expect(out.receipt.amount).toBe(2500);
+  });
+  it('full collect marks PAID; overpayment and double-pay are rejected', async () => {
+    const { svc } = feesSvc({ id: 'i1', instituteId: 'inst1', studentId: 's1', amount: 10000, paidAmount: 4000 });
+    const out = await svc.collect(tenant(Role.ADMIN), user, 'i1', { amount: 6000 });
+    expect(out.installment.status).toBe('PAID');
+    await expect(svc.collect(tenant(Role.ADMIN), user, 'i1', { amount: 6001 })).rejects.toThrow(/exceeds balance/);
+    const paid = feesSvc({ id: 'i1', instituteId: 'inst1', studentId: 's1', amount: 10000, paidAmount: 10000 });
+    await expect(paid.svc.collect(tenant(Role.ADMIN), user, 'i1', { amount: 1 })).rejects.toThrow(/already fully paid/);
+  });
+  it('cross-tenant installment is 404', async () => {
+    const { svc } = feesSvc(null);
+    await expect(svc.collect(tenant(Role.ADMIN), user, 'nope', { amount: 1 })).rejects.toBeInstanceOf(NotFoundException);
+  });
+});
+
+describe('auth OTP flow', () => {
+  function authSvc() {
+    const store: any = { user: null, otp: null };
+    const prisma: any = {
+      user: {
+        findUnique: vi.fn().mockImplementation(() => Promise.resolve(store.user)),
+        create: vi.fn().mockImplementation(({ data }: any) => { store.user = { id: 'u1', isSuperAdmin: false, ...data }; return Promise.resolve(store.user); }),
+        update: vi.fn().mockImplementation(({ data }: any) => { Object.assign(store.user, data); return Promise.resolve(store.user); }),
+      },
+      otpCode: {
+        create: vi.fn().mockImplementation(({ data }: any) => { store.otp = { id: 'o1', attempts: 0, usedAt: null, ...data }; return Promise.resolve(store.otp); }),
+        findFirst: vi.fn().mockImplementation(() => Promise.resolve(store.otp && !store.otp.usedAt && store.otp.expiresAt > new Date() ? store.otp : null)),
+        update: vi.fn().mockImplementation(({ data }: any) => {
+          if (data.attempts?.increment) store.otp.attempts += 1;
+          else Object.assign(store.otp, data);
+          return Promise.resolve(store.otp);
+        }),
+      },
+      membership: { findMany: vi.fn().mockResolvedValue([]) },
+      refreshToken: { create: vi.fn().mockResolvedValue({}) },
+    };
+    const jwt: any = { signAsync: vi.fn().mockResolvedValue('access-token') };
+    const mailSvc: any = { sendOtp: vi.fn(), sendGeneric: vi.fn() };
+    return { svc: new AuthService(prisma, jwt, mailSvc, push, realtime), store, mailSvc };
+  }
+
+  it('register sends OTP (hashed at rest), wrong OTP rejected, correct OTP verifies + issues tokens', async () => {
+    const { svc, store, mailSvc } = authSvc();
+    const out = await svc.register({ name: 'Test', email: 't@test.dev', password: 'Password@1' });
+    expect(out).toEqual({ message: 'OTP sent to your email', email: 't@test.dev' });
+    expect(mailSvc.sendOtp).toHaveBeenCalled();
+    const otp = mailSvc.sendOtp.mock.calls[0][1] as string;
+    expect(otp).toMatch(/^\d{6}$/);
+    expect(store.otp.codeHash).toBe(sha256(otp));
+    expect(store.otp.codeHash).not.toBe(otp);
+    await expect(svc.verifyOtp({ email: 't@test.dev', otp: '000000' })).rejects.toThrow('Invalid OTP');
+    const verified = await svc.verifyOtp({ email: 't@test.dev', otp });
+    expect(verified.body.accessToken).toBe('access-token');
+    expect(verified.body.user.emailVerified).toBe(true);
+    expect(verified.refreshToken).toBeTruthy();
+    // OTP is single-use.
+    await expect(svc.verifyOtp({ email: 't@test.dev', otp })).rejects.toThrow(/expired/);
+  });
+
+  it('login rejects unverified users', async () => {
+    const { svc, store } = authSvc();
+    await svc.register({ name: 'Test', email: 't@test.dev', password: 'Password@1' });
+    expect(store.user.emailVerified).toBe(false);
+    await expect(svc.login({ email: 't@test.dev', password: 'Password@1' })).rejects.toThrow(/verify your email/);
+  });
+});
+
+describe('razorpay signature verification', () => {
+  it('accepts valid HMAC and rejects tampered', () => {
+    const sig = createHmac('sha256', 'secret').update('order_1|pay_1').digest('hex');
+    expect(verifyRazorpaySignature('order_1', 'pay_1', sig, 'secret')).toBe(true);
+    expect(verifyRazorpaySignature('order_1', 'pay_2', sig, 'secret')).toBe(false);
+  });
+});
+
+describe('no mock payments (PLAN-09/FEE-06): unconfigured Razorpay = 503', () => {
+  it('billing verify and fee verify refuse instead of activating/marking paid', async () => {
+    delete process.env.RAZORPAY_KEY_ID;
+    delete process.env.RAZORPAY_KEY_SECRET;
+    const fees = new FeesService({} as any, realtime, audit, notifications, mail);
+    const billing = new BillingService({} as any, realtime, audit, fees);
+    await expect(billing.verify(tenant(Role.OWNER), user, {} as any)).rejects.toMatchObject({ status: 503 });
+    await expect(fees.verifyFeePayment(tenant(Role.STUDENT), user, {} as any)).rejects.toMatchObject({ status: 503 });
+    // Billing is owner-only even before the payment check (PLAN-16).
+    await expect(billing.verify(tenant(Role.ADMIN), user, {} as any)).rejects.toMatchObject({ status: 403 });
+  });
+});
+
+describe('upload content sniffing (UPL-03/UPL-11)', () => {
+  it('rejects HTML disguised as PDF and plain zip; accepts real PDF/PNG', () => {
+    expect(sniffUpload(Buffer.from('<html><script>alert(1)</script></html>'))).toBeNull();
+    expect(sniffUpload(Buffer.from('PK\x03\x04plain-zip-content'))).toBeNull();
+    expect(sniffUpload(Buffer.from('%PDF-1.7 fake'))?.ext).toBe('pdf');
+    expect(sniffUpload(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]))?.ext).toBe('png');
+  });
+});
+
+describe('JWT secret policy (AUTH-20)', () => {
+  it('missing/short/placeholder secrets are problems; strong ones pass', () => {
+    expect(secretProblem('JWT_ACCESS_SECRET', undefined)).toMatch(/missing/);
+    expect(secretProblem('JWT_ACCESS_SECRET', 'short')).toMatch(/too weak/);
+    expect(secretProblem('JWT_ACCESS_SECRET', 'dev-access-secret-change-me-0123456789')).toMatch(/too weak/);
+    expect(secretProblem('JWT_ACCESS_SECRET', 'a'.repeat(40))).toBeNull();
+  });
+});

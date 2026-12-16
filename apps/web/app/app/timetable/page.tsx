@@ -1,0 +1,186 @@
+"use client";
+import * as React from "react";
+import { toast } from "sonner";
+import { CalendarDays, Plus, Trash2 } from "lucide-react";
+import {
+  ConfirmDialog, EmptyState, ErrorState, Field, LoadingRows, PageHeader, SelectField,
+} from "@/components/common";
+import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
+import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
+import { Input } from "@/components/ui/input";
+import { api, ApiError } from "@/lib/api";
+import { useApiMutation, useList } from "@/lib/hooks";
+import { useRole } from "@/lib/store";
+import { cn, DAYS, DAYS_SHORT } from "@/lib/utils";
+
+interface Slot {
+  id: string; batchId: string; subjectId: string; teacherId?: string | null; room?: string | null;
+  dayOfWeek: number; startTime: string; endTime: string;
+  batch?: { name: string }; subject?: { name: string }; teacher?: { name: string } | null;
+}
+interface Batch { id: string; name: string; courseId: string }
+interface Subject { id: string; name: string; courseId: string }
+interface Member { id: string; userId?: string; user?: { id: string; name: string; email: string }; name?: string; email?: string }
+
+export default function TimetablePage() {
+  const role = useRole();
+  const canWrite = role === "OWNER" || role === "ADMIN";
+  const [batchFilter, setBatchFilter] = React.useState("ALL");
+  const [createOpen, setCreateOpen] = React.useState(false);
+  const [deleting, setDeleting] = React.useState<Slot | null>(null);
+  const todayIdx = new Date().getDay();
+
+  const slots = useList<Slot>(
+    ["timetable", batchFilter],
+    batchFilter === "ALL" ? "/timetable" : `/timetable?batchId=${batchFilter}`,
+  );
+  const batches = useList<Batch>(["batches"], "/batches");
+  const subjects = useList<Subject>(["subjects", "all"], "/subjects");
+  const teachers = useList<Member>(["members", "TEACHER"], "/members?role=TEACHER", canWrite);
+
+  const remove = useApiMutation(
+    (id: string) => api(`/timetable/${id}`, { method: "DELETE" }),
+    { invalidate: [["timetable"]], success: "Slot removed", onSuccess: () => setDeleting(null) },
+  );
+
+  const byDay = DAYS.map((_, d) =>
+    (slots.data ?? []).filter((s) => s.dayOfWeek === d).sort((a, b) => a.startTime.localeCompare(b.startTime)));
+
+  return (
+    <div>
+      <PageHeader title="Timetable" description="Weekly schedule. Teacher, room and batch clashes are blocked automatically."
+        action={canWrite ? <Button onClick={() => setCreateOpen(true)}><Plus /> Add slot</Button> : undefined} />
+      <div className="mb-4 w-64">
+        <SelectField value={batchFilter} onChange={setBatchFilter} placeholder="All batches"
+          options={[{ value: "ALL", label: "All batches" }, ...(batches.data ?? []).map((b) => ({ value: b.id, label: b.name }))]} />
+      </div>
+
+      {slots.isLoading ? <LoadingRows />
+      : slots.isError ? <ErrorState message={(slots.error as Error)?.message} onRetry={() => slots.refetch()} />
+      : (slots.data ?? []).length === 0 ? (
+        <EmptyState title="No timetable slots" description="Add weekly slots for each batch; clashes will be rejected with a clear message."
+          action={canWrite ? <Button onClick={() => setCreateOpen(true)}><Plus /> Add slot</Button> : undefined} />
+      ) : (
+        <div className="grid gap-4 md:grid-cols-2 xl:grid-cols-4 2xl:grid-cols-7">
+          {DAYS.map((day, d) => (
+            <div key={day} className={cn("rounded-xl border p-3", d === todayIdx ? "border-gold bg-accent/40" : "bg-card")}>
+              <p className="mb-3 flex items-center justify-between text-sm font-bold">
+                {DAYS_SHORT[d]}
+                {d === todayIdx ? <Badge variant="gold">Today</Badge> : <span className="text-xs font-normal text-muted-foreground">{byDay[d].length}</span>}
+              </p>
+              <div className="space-y-2.5">
+                {byDay[d].length === 0 ? <p className="text-xs text-muted-foreground">No classes</p> : byDay[d].map((s) => (
+                  <div key={s.id} className="group rounded-lg border-l-4 border-primary bg-secondary/60 p-2.5">
+                    <p className="text-sm font-semibold leading-tight">{s.subject?.name ?? "Subject"}</p>
+                    <p className="mt-0.5 text-xs text-muted-foreground">{s.batch?.name ?? ""}</p>
+                    <p className="text-xs text-muted-foreground">{s.startTime}–{s.endTime}{s.room ? ` · Room ${s.room}` : ""}</p>
+                    {s.teacher?.name ? <p className="text-xs text-muted-foreground">{s.teacher.name}</p> : null}
+                    {canWrite ? (
+                      <Button size="sm" variant="ghost" className="mt-1 h-7 px-2 text-destructive" onClick={() => setDeleting(s)}>
+                        <Trash2 className="h-3.5 w-3.5" /> Remove
+                      </Button>
+                    ) : null}
+                  </div>
+                ))}
+              </div>
+            </div>
+          ))}
+        </div>
+      )}
+
+      <p className="mt-4 flex items-center gap-2 text-xs text-muted-foreground">
+        <CalendarDays className="h-4 w-4" /> Receptionists and teachers can view the timetable; only Owner/Admin can change it.
+      </p>
+
+      <CreateSlotDialog open={createOpen} onOpenChange={setCreateOpen}
+        batches={batches.data ?? []} subjects={subjects.data ?? []} teachers={teachers.data ?? []} />
+      <ConfirmDialog open={Boolean(deleting)} onOpenChange={(o) => !o && setDeleting(null)}
+        title="Remove this timetable slot?"
+        description={`${deleting?.subject?.name ?? "Class"} · ${deleting ? DAYS[deleting.dayOfWeek] : ""} ${deleting?.startTime ?? ""}–${deleting?.endTime ?? ""}`}
+        confirmLabel="Remove slot" loading={remove.isPending}
+        onConfirm={() => deleting && remove.mutate(deleting.id)} />
+    </div>
+  );
+}
+
+function CreateSlotDialog({ open, onOpenChange, batches, subjects, teachers }: {
+  open: boolean; onOpenChange: (o: boolean) => void;
+  batches: Batch[]; subjects: Subject[]; teachers: Member[];
+}) {
+  const [form, setForm] = React.useState({ batchId: "", subjectId: "", teacherId: "", room: "", dayOfWeek: "1", startTime: "17:00", endTime: "18:00" });
+  const batch = batches.find((b) => b.id === form.batchId);
+  const courseSubjects = subjects.filter((s) => !batch || s.courseId === batch.courseId);
+  const create = useApiMutation(
+    () => api("/timetable", {
+      body: {
+        batchId: form.batchId, subjectId: form.subjectId,
+        teacherId: form.teacherId || undefined, room: form.room || undefined,
+        dayOfWeek: Number(form.dayOfWeek), startTime: form.startTime, endTime: form.endTime,
+      },
+    }),
+    {
+      invalidate: [["timetable"]], success: "Timetable slot added", silentError: true,
+      onSuccess: () => onOpenChange(false),
+    },
+  );
+
+  async function submit(e: React.FormEvent) {
+    e.preventDefault();
+    if (!form.batchId) return toast.error("Select a batch");
+    if (!form.subjectId) return toast.error("Select a subject");
+    if (form.endTime <= form.startTime) return toast.error("End time must be after start time");
+    try {
+      await create.mutateAsync(undefined as never);
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 409) {
+        toast.error(`Clash detected: ${err.message}`);
+      } else {
+        toast.error(err instanceof ApiError ? err.message : "Could not add the slot");
+      }
+    }
+  }
+
+  return (
+    <Dialog open={open} onOpenChange={onOpenChange}>
+      <DialogContent>
+        <DialogHeader>
+          <DialogTitle>Add timetable slot</DialogTitle>
+          <DialogDescription>If the teacher, room or batch is busy at that time, you will see exactly what clashes.</DialogDescription>
+        </DialogHeader>
+        <form method="post" className="space-y-4" onSubmit={submit}>
+          <div className="grid gap-4 sm:grid-cols-2">
+            <Field label="Batch">
+              <SelectField value={form.batchId} placeholder="Select batch"
+                onChange={(v) => setForm({ ...form, batchId: v, subjectId: "" })}
+                options={batches.map((b) => ({ value: b.id, label: b.name }))} />
+            </Field>
+            <Field label="Subject">
+              <SelectField value={form.subjectId} placeholder="Select subject"
+                onChange={(v) => setForm({ ...form, subjectId: v })}
+                options={courseSubjects.map((s) => ({ value: s.id, label: s.name }))} />
+            </Field>
+            <Field label="Teacher">
+              <SelectField value={form.teacherId} placeholder="Select teacher"
+                onChange={(v) => setForm({ ...form, teacherId: v })}
+                options={teachers.map((t) => ({ value: t.user?.id ?? t.userId ?? t.id, label: t.user?.name ?? t.name ?? t.email ?? "Teacher" }))} />
+            </Field>
+            <Field label="Room"><Input value={form.room} onChange={(e) => setForm({ ...form, room: e.target.value })} placeholder="e.g. A-2" /></Field>
+            <Field label="Day">
+              <SelectField value={form.dayOfWeek} onChange={(v) => setForm({ ...form, dayOfWeek: v })}
+                options={DAYS.map((d, i) => ({ value: String(i), label: d }))} />
+            </Field>
+            <div className="grid grid-cols-2 gap-3">
+              <Field label="Starts"><Input type="time" value={form.startTime} onChange={(e) => setForm({ ...form, startTime: e.target.value })} /></Field>
+              <Field label="Ends"><Input type="time" value={form.endTime} onChange={(e) => setForm({ ...form, endTime: e.target.value })} /></Field>
+            </div>
+          </div>
+          <DialogFooter>
+            <Button type="button" variant="outline" onClick={() => onOpenChange(false)}>Cancel</Button>
+            <Button type="submit" loading={create.isPending}>Add slot</Button>
+          </DialogFooter>
+        </form>
+      </DialogContent>
+    </Dialog>
+  );
+}

@@ -1,0 +1,158 @@
+"use client";
+import * as React from "react";
+import { toast } from "sonner";
+import { CheckCircle2, HelpCircle, MessageSquareReply, Plus } from "lucide-react";
+import {
+  EmptyState, ErrorState, Field, LoadingRows, PageHeader, SelectField, StatusBadge,
+} from "@/components/common";
+import { Avatar, AvatarFallback } from "@/components/ui/avatar";
+import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
+import { Card, CardContent } from "@/components/ui/card";
+import { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
+import { Input } from "@/components/ui/input";
+import { Textarea } from "@/components/ui/textarea";
+import { api, asList } from "@/lib/api";
+import { useApiMutation, useList } from "@/lib/hooks";
+import { useRole } from "@/lib/store";
+import { fmtDateTime, initials, titleCase } from "@/lib/utils";
+
+interface Reply { id: string; body?: string; text?: string; createdAt: string; author?: { name: string } | null; user?: { name: string } | null }
+interface Doubt {
+  id: string; title?: string; question?: string; body?: string; status: string; createdAt: string;
+  subject?: { name: string } | null; student?: { name?: string; user?: { name: string } } | null;
+  askedBy?: { name: string } | null; replies?: Reply[];
+}
+interface Subject { id: string; name: string }
+
+export default function DoubtsPage() {
+  const role = useRole();
+  const canReply = role === "OWNER" || role === "ADMIN" || role === "TEACHER";
+  const canAsk = role === "STUDENT" || role === "PARENT";
+  const [status, setStatus] = React.useState("ALL");
+  const [askOpen, setAskOpen] = React.useState(false);
+  const [replyText, setReplyText] = React.useState<Record<string, string>>({});
+
+  const doubts = useList<Doubt>(["doubts", status], status === "ALL" ? "/doubts" : `/doubts?status=${status}`);
+  const subjects = useList<Subject>(["subjects", "all"], "/subjects", canAsk);
+
+  const reply = useApiMutation(
+    (v: { id: string; body: string }) => api(`/doubts/${v.id}/reply`, { body: { reply: v.body } }),
+    { invalidate: [["doubts"]], success: "Reply posted" },
+  );
+  const setDoubtStatus = useApiMutation(
+    (v: { id: string; status: string }) => api(`/doubts/${v.id}`, { method: "PATCH", body: { status: v.status } }),
+    { invalidate: [["doubts"]], success: "Doubt updated" },
+  );
+
+  return (
+    <div>
+      <PageHeader title="Doubt Desk" description={canReply ? "Answer student doubts and mark them resolved." : "Ask your teachers — answers appear here and in notifications."}
+        action={canAsk ? <Button onClick={() => setAskOpen(true)}><Plus /> Ask a doubt</Button> : undefined} />
+      <div className="mb-4 w-52">
+        <SelectField value={status} onChange={setStatus} placeholder="All doubts"
+          options={[{ value: "ALL", label: "All doubts" }, ...["OPEN", "ANSWERED", "RESOLVED"].map((s) => ({ value: s, label: titleCase(s) }))]} />
+      </div>
+
+      {doubts.isLoading ? <LoadingRows />
+      : doubts.isError ? <ErrorState message={(doubts.error as Error)?.message} onRetry={() => doubts.refetch()} />
+      : (doubts.data ?? []).length === 0 ? (
+        <EmptyState title="No doubts here" description={canAsk ? "Stuck on a concept? Ask your first doubt." : "Student doubts will appear here."}
+          action={canAsk ? <Button onClick={() => setAskOpen(true)}><Plus /> Ask a doubt</Button> : undefined} />
+      ) : (
+        <div className="space-y-4">
+          {(doubts.data ?? []).map((d) => {
+            const asker = d.student?.user?.name ?? d.student?.name ?? d.askedBy?.name ?? "Student";
+            const replies = asList<Reply>(d.replies ?? []);
+            return (
+              <Card key={d.id}><CardContent className="p-5">
+                <div className="flex items-start gap-3">
+                  <span className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-secondary text-primary"><HelpCircle className="h-5 w-5" /></span>
+                  <div className="min-w-0 flex-1">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <p className="font-semibold">{d.title ?? d.question ?? "Doubt"}</p>
+                      <StatusBadge status={d.status} />
+                      {d.subject?.name ? <Badge variant="secondary">{d.subject.name}</Badge> : null}
+                    </div>
+                    {d.body && d.body !== d.title ? <p className="mt-1 text-sm text-muted-foreground">{d.body}</p> : null}
+                    <p className="mt-1 text-xs text-muted-foreground">{asker} · {fmtDateTime(d.createdAt)}</p>
+
+                    {replies.length > 0 ? (
+                      <ul className="mt-4 space-y-3 border-l-2 border-secondary pl-4">
+                        {replies.map((r) => (
+                          <li key={r.id} className="flex gap-2.5">
+                            <Avatar className="h-8 w-8"><AvatarFallback>{initials(r.author?.name ?? r.user?.name)}</AvatarFallback></Avatar>
+                            <div>
+                              <p className="text-sm"><span className="font-semibold">{r.author?.name ?? r.user?.name ?? "Teacher"}</span>
+                                <span className="ml-2 text-xs text-muted-foreground">{fmtDateTime(r.createdAt)}</span></p>
+                              <p className="text-sm text-muted-foreground">{r.body ?? r.text}</p>
+                            </div>
+                          </li>
+                        ))}
+                      </ul>
+                    ) : null}
+
+                    {canReply ? (
+                      <div className="mt-4 flex flex-wrap gap-2">
+                        <Input className="min-w-56 flex-1" placeholder="Write your answer…"
+                          value={replyText[d.id] ?? ""}
+                          onChange={(e) => setReplyText({ ...replyText, [d.id]: e.target.value })} />
+                        <Button loading={reply.isPending}
+                          onClick={() => {
+                            const body = (replyText[d.id] ?? "").trim();
+                            if (!body) return toast.error("Write an answer first");
+                            reply.mutate({ id: d.id, body }, { onSuccess: () => setReplyText({ ...replyText, [d.id]: "" }) });
+                          }}>
+                          <MessageSquareReply /> Reply
+                        </Button>
+                        {d.status !== "RESOLVED" ? (
+                          <Button variant="outline" loading={setDoubtStatus.isPending}
+                            onClick={() => setDoubtStatus.mutate({ id: d.id, status: "RESOLVED" })}>
+                            <CheckCircle2 /> Mark resolved
+                          </Button>
+                        ) : null}
+                      </div>
+                    ) : null}
+                  </div>
+                </div>
+              </CardContent></Card>
+            );
+          })}
+        </div>
+      )}
+
+      <AskDialog open={askOpen} onOpenChange={setAskOpen} subjects={subjects.data ?? []} />
+    </div>
+  );
+}
+
+function AskDialog({ open, onOpenChange, subjects }: { open: boolean; onOpenChange: (o: boolean) => void; subjects: Subject[] }) {
+  const [form, setForm] = React.useState({ title: "", body: "", subjectId: "" });
+  const ask = useApiMutation(
+    () => api("/doubts", { body: { title: form.title, body: form.body || undefined, subjectId: form.subjectId || undefined } }),
+    { invalidate: [["doubts"]], success: "Doubt posted — your teacher has been notified", onSuccess: () => onOpenChange(false) },
+  );
+  return (
+    <Dialog open={open} onOpenChange={onOpenChange}>
+      <DialogContent>
+        <DialogHeader><DialogTitle>Ask a doubt</DialogTitle></DialogHeader>
+        <form method="post" className="space-y-4" onSubmit={(e) => {
+          e.preventDefault();
+          if (form.title.trim().length < 5) return toast.error("Describe your doubt in a few words");
+          ask.mutate(undefined as never);
+        }}>
+          <Field label="Your doubt"><Input value={form.title} onChange={(e) => setForm({ ...form, title: e.target.value })} placeholder="e.g. Why is torque zero about the centre of mass here?" required /></Field>
+          <Field label="Subject">
+            <SelectField value={form.subjectId} onChange={(v) => setForm({ ...form, subjectId: v })} placeholder="Select subject"
+              options={subjects.map((s) => ({ value: s.id, label: s.name }))} />
+          </Field>
+          <Field label="Details (optional)"><Textarea value={form.body} onChange={(e) => setForm({ ...form, body: e.target.value })} placeholder="Chapter, question number, where you got stuck…" rows={4} /></Field>
+          <DialogFooter>
+            <Button type="button" variant="outline" onClick={() => onOpenChange(false)}>Cancel</Button>
+            <Button type="submit" loading={ask.isPending}>Post doubt</Button>
+          </DialogFooter>
+        </form>
+      </DialogContent>
+    </Dialog>
+  );
+}

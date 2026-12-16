@@ -1,0 +1,71 @@
+# Coaching Institute API — Render Blueprint (Node web service).
+# Usage: Render Dashboard -> New -> Blueprint -> connect this repo.
+# Secrets are marked sync: false so Render prompts for them instead of
+# storing values in git. See README "Deployment" for the full flow.
+services:
+  - type: web
+    name: coaching-institute-api
+    runtime: node
+    plan: free
+    buildCommand: npm ci --include=dev && npm run build:shared && npm run build --workspace=@coaching/api
+    startCommand: npm run start --workspace=@coaching/api
+    healthCheckPath: /health
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: DATABASE_URL
+        sync: false
+      - key: JWT_ACCESS_SECRET
+        generateValue: true
+      - key: JWT_REFRESH_SECRET
+        generateValue: true
+      # Set to the final Vercel origin, e.g. https://your-app.vercel.app
+      - key: CLIENT_URL
+        sync: false
+      # Optional integrations — omit values to use built-in fallbacks.
+      - key: GOOGLE_CLIENT_ID
+        sync: false
+      - key: GOOGLE_CLIENT_SECRET
+        sync: false
+      - key: GOOGLE_CALLBACK_URL
+        sync: false
+      - key: EMAILJS_SERVICE_ID
+        sync: false
+      - key: EMAILJS_PUBLIC_KEY
+        sync: false
+      - key: EMAILJS_PRIVATE_KEY
+        sync: false
+      - key: EMAILJS_TEMPLATE_OTP
+        sync: false
+      - key: EMAILJS_TEMPLATE_GENERIC
+        sync: false
+      - key: CLOUDINARY_CLOUD_NAME
+        sync: false
+      - key: CLOUDINARY_API_KEY
+        sync: false
+      - key: CLOUDINARY_API_SECRET
+        sync: false
+      - key: RAZORPAY_KEY_ID
+        sync: false
+      - key: RAZORPAY_KEY_SECRET
+        sync: false
+      - key: RAZORPAY_WEBHOOK_SECRET
+        sync: false
+      - key: PRO_PLAN_PRICE_INR
+        value: "1999"
+      - key: VAPID_PUBLIC_KEY
+        sync: false
+      - key: VAPID_PRIVATE_KEY
+        sync: false
+      - key: VAPID_SUBJECT
+        sync: false
+      - key: LOG_LEVEL
+        value: info
+      # One proxy hop (Render) so req.ip / rate limits see the real client.
+      - key: TRUST_PROXY
+        value: "1"
+      # Keep /api/docs closed in production unless deliberately enabled.
+      - key: SWAGGER_ENABLED
+        value: "false"
+      # COOKIE_SAMESITE intentionally unset: production defaults to
+      # SameSite=None + Secure for the cross-site Vercel + Render topology.

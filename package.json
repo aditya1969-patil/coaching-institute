@@ -1,0 +1,47 @@
+{
+  "description": "Coaching Institute Management + LMS — multi-tenant SaaS (Next.js + NestJS + PostgreSQL/Prisma)",
+  "engines": {
+    "node": ">=20.19"
+  },
+  "name": "coaching-institute",
+  "private": true,
+  "scripts": {
+    "build": "npm run build:shared && npm run build --workspace=@coaching/api && npm run build --workspace=@coaching/web",
+    "build:api": "npm run build:shared && npm run build --workspace=@coaching/api",
+    "build:shared": "npm run build --workspace=@coaching/shared",
+    "build:web": "npm run build:shared && npm run build --workspace=@coaching/web",
+    "db:generate": "npm run prisma:generate --workspace=@coaching/api",
+    "db:migrate": "npm run prisma:migrate --workspace=@coaching/api",
+    "db:push": "npm run prisma:push --workspace=@coaching/api",
+    "db:seed": "npm run build:shared && npm run seed --workspace=@coaching/api",
+    "dev": "npm run build:shared && npm run db:generate && node scripts/dev.mjs",
+    "dev:api": "npm run build:shared && npm run db:generate && npm run start:dev --workspace=@coaching/api",
+    "dev:web": "npm run dev --workspace=@coaching/web",
+    "lint": "npm run lint --workspace=@coaching/api && npm run lint --workspace=@coaching/web",
+    "setup:env": "node scripts/setup-env.mjs",
+    "start": "node scripts/start.mjs",
+    "start:api": "npm run start --workspace=@coaching/api",
+    "start:web": "npm run start --workspace=@coaching/web",
+    "test": "npm run build:shared && npm run test --workspace=@coaching/api",
+    "typecheck": "npm run build:shared && npm run typecheck --workspace=@coaching/api && npm run typecheck --workspace=@coaching/web"
+  },
+  "version": "1.0.0",
+  "workspaces": [
+    "apps/*",
+    "packages/*"
+  ],
+  "overrides": {
+    "eslint": "^10.17.0"
+  },
+  "optionalDependencies": {
+    "@esbuild/win32-x64": "0.28.2",
+    "@next/swc-win32-x64-msvc": "16.5.1",
+    "@tailwindcss/oxide-win32-x64-msvc": "4.3.5",
+    "lightningcss-win32-x64-msvc": "1.33.0"
+  },
+  "allowScripts": {
+    "@prisma/engines": true,
+    "prisma": true,
+    "esbuild": true
+  }
+}

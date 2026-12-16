@@ -1,0 +1,106 @@
+"use client";
+import * as React from "react";
+import { QueryClient, QueryClientProvider, useQueryClient } from "@tanstack/react-query";
+import { Toaster } from "sonner";
+import { io, type Socket } from "socket.io-client";
+import { useAuth } from "@/lib/store";
+import { SOCKET_URL, restoreSession } from "@/lib/api";
+import { NavigationProgress } from "@/components/navigation-progress";
+
+const RESOURCE_KEYS: Record<string, string[][]> = {
+  enquiry: [["enquiries"], ["dashboard"], ["reports"]],
+  enquiries: [["enquiries"], ["dashboard"]],
+  student: [["students"], ["dashboard"], ["batches"]],
+  students: [["students"], ["dashboard"]],
+  course: [["courses"], ["subjects"]],
+  courses: [["courses"]],
+  subject: [["subjects"], ["courses"]],
+  chapter: [["chapters"], ["subjects"]],
+  batch: [["batches"], ["timetable"]],
+  batches: [["batches"]],
+  timetable: [["timetable"], ["dashboard"]],
+  fee: [["fees"], ["dues"], ["payments"], ["dashboard"], ["reports"]],
+  fees: [["fees"], ["dues"], ["payments"]],
+  installment: [["fees"], ["dues"]],
+  payment: [["fees"], ["payments"], ["dashboard"]],
+  attendance: [["attendance"], ["dashboard"], ["reports"]],
+  test: [["tests"], ["dashboard"]],
+  tests: [["tests"]],
+  attempt: [["tests"], ["results"]],
+  material: [["materials"]],
+  materials: [["materials"]],
+  homework: [["homework"]],
+  doubt: [["doubts"]],
+  doubts: [["doubts"]],
+  announcement: [["announcements"], ["notifications"]],
+  announcements: [["announcements"]],
+  visitor: [["visitors"]],
+  visitors: [["visitors"]],
+  member: [["members"], ["students"]],
+  members: [["members"]],
+  notification: [["notifications"]],
+  notifications: [["notifications"]],
+  institute: [["institute"], ["billing"]],
+  billing: [["billing"], ["institute"]],
+  certificate: [["certificates"]],
+  audit: [["audit"], ["reports"]],
+  "super-admin": [["super-admin"]],
+};
+
+function Realtime() {
+  const qc = useQueryClient();
+  const token = useAuth((s) => s.accessToken);
+  const instituteId = useAuth((s) => s.activeInstituteId);
+  React.useEffect(() => {
+    if (!token) return;
+    const socket: Socket = io(SOCKET_URL, { auth: { token }, transports: ["websocket", "polling"] });
+    const join = () => { if (instituteId) socket.emit("join", { instituteId }); };
+    socket.on("connect", join);
+    socket.on("resource:changed", (payload: { resource?: string }) => {
+      const keys = RESOURCE_KEYS[(payload?.resource ?? "").toLowerCase()] ?? [[payload?.resource ?? ""]];
+      keys.forEach((k) => { if (k[0]) qc.invalidateQueries({ queryKey: k }); });
+      qc.invalidateQueries({ queryKey: ["notifications"] });
+    });
+    socket.on("notification:new", () => qc.invalidateQueries({ queryKey: ["notifications"] }));
+    return () => { socket.disconnect(); };
+  }, [token, instituteId, qc]);
+  return null;
+}
+
+function SessionRestore() {
+  // Access token is memory-only: after a full reload, restore it once from
+  // the httpOnly refresh cookie if we believe a session exists (persisted
+  // user or an /app/* route). Anonymous marketing visits make no API call.
+  React.useEffect(() => {
+    const s = useAuth.getState();
+    if (!s.accessToken && (s.user || window.location.pathname.startsWith("/app/"))) {
+      void restoreSession();
+    }
+  }, []);
+  return null;
+}
+
+function ThemeSync() {
+  const theme = useAuth((s) => s.theme);
+  React.useEffect(() => {
+    document.documentElement.classList.toggle("dark", theme === "dark");
+  }, [theme]);
+  return null;
+}
+
+export function Providers({ children }: { children: React.ReactNode }) {
+  const [client] = React.useState(
+    () => new QueryClient({ defaultOptions: { queries: { staleTime: 60_000, gcTime: 5 * 60_000, retry: 1, refetchOnWindowFocus: false } } }),
+  );
+  const theme = useAuth((s) => s.theme);
+  return (
+    <QueryClientProvider client={client}>
+      <React.Suspense fallback={null}><NavigationProgress /></React.Suspense>
+      <SessionRestore />
+      <ThemeSync />
+      <Realtime />
+      {children}
+      <Toaster richColors position="top-right" theme={theme} closeButton />
+    </QueryClientProvider>
+  );
+}
