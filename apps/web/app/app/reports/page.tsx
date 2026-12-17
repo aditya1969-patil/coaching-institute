@@ -46,7 +46,7 @@ export default function ReportsPage() {
   }));
   const feeSplit = [
     { name: "Collected", value: num(o.totalCollected ?? o.collections) },
-    { name: "Due", value: num(o.totalDues ?? o.dues) },
+    { name: "Outstanding", value: num(o.totalDues ?? o.dues) },
   ].filter((x) => x.value > 0);
   const hasCharts = collections.length + admissions.length + enquiryFunnel.length + feeSplit.length > 0;
 
@@ -67,7 +67,7 @@ export default function ReportsPage() {
           <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-5">
             <StatCard label="Students" value={num(o.totalStudents ?? o.students) || "—"} icon={<GraduationCap />} />
             <StatCard label="Collected" value={inr(num(o.totalCollected ?? o.collections))} icon={<IndianRupee />} />
-            <StatCard label="Dues" value={inr(num(o.totalDues ?? o.dues))} icon={<Wallet />} />
+            <StatCard label="Outstanding dues" value={inr(num(o.totalDues ?? o.dues))} icon={<Wallet />} sub={o.totalRemaining !== undefined ? `${inr(num(o.totalRemaining))} total remaining incl. future` : undefined} />
             <StatCard label="Admissions" value={num(o.totalAdmissions ?? o.admissions) || "—"} icon={<UserCheck />} />
             <StatCard label="Attendance" value={o.attendancePercent !== undefined ? `${num(o.attendancePercent).toFixed(0)}%` : "—"} icon={<CalendarCheck />} />
           </div>

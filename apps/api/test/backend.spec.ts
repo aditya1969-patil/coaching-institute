@@ -5,7 +5,7 @@
  */
 import { describe, expect, it, vi } from 'vitest';
 import { ForbiddenException, NotFoundException, UnauthorizedException } from '@nestjs/common';
-import { Role } from '@coaching/shared';
+import { deriveInstallmentStatus, feeDayStart, Role, summarizeInstallments } from '@coaching/shared';
 import { TenantGuard, RolesGuard } from '../src/common/guards';
 import { assertPlanCap } from '../src/common/scope';
 import { TimetableService } from '../src/timetable/timetable';
@@ -205,6 +205,106 @@ describe('fee collection: partial payment + receipt', () => {
   it('cross-tenant installment is 404', async () => {
     const { svc } = feesSvc(null);
     await expect(svc.collect(tenant(Role.ADMIN), user, 'nope', { amount: 1 })).rejects.toBeInstanceOf(NotFoundException);
+  });
+});
+
+describe('fees logic: due/overdue/outstanding definitions', () => {
+  const today = feeDayStart(new Date());
+  const day = 24 * 3600 * 1000;
+  const yesterday = new Date(today.getTime() - day);
+  const future = new Date(today.getTime() + 30 * day);
+  const inst = (over: any) => ({
+    id: over.id, instituteId: 'inst1', studentId: 's1', amount: 10000, paidAmount: 0,
+    dueDate: today, status: 'PENDING', ...over,
+  });
+  // Rows: due-today partial, overdue unpaid (stale stored PENDING),
+  // future pending, fully paid overdue-date, waived overdue-date.
+  const rows = [
+    inst({ id: 'due-today', amount: 28333, paidAmount: 14166, dueDate: today, status: 'OVERDUE' }),
+    inst({ id: 'overdue', amount: 28334, paidAmount: 0, dueDate: yesterday, status: 'PENDING' }),
+    inst({ id: 'future', amount: 28333, paidAmount: 0, dueDate: future, status: 'PENDING' }),
+    inst({ id: 'paid', amount: 10000, paidAmount: 10000, dueDate: yesterday, status: 'PAID' }),
+    inst({ id: 'waived', amount: 5000, paidAmount: 0, dueDate: yesterday, status: 'WAIVED' }),
+    inst({ id: 'child2-due', studentId: 's2', amount: 20000, paidAmount: 5000, dueDate: today, status: 'PARTIALLY_PAID' }),
+    inst({ id: 'child2-future', studentId: 's2', amount: 20000, paidAmount: 0, dueDate: future, status: 'PENDING' }),
+  ];
+  function fakePrisma(links: any[] = []) {
+    const match = (r: any, where: any) => {
+      if (where.instituteId && r.instituteId !== where.instituteId) return false;
+      if (where.studentId) {
+        const ids = typeof where.studentId === 'string' ? [where.studentId] : where.studentId.in;
+        if (!ids.includes(r.studentId)) return false;
+      }
+      if (where.status) {
+        if (typeof where.status === 'string' && r.status !== where.status) return false;
+        if (where.status.notIn && where.status.notIn.includes(r.status)) return false;
+        if (where.status.in && !where.status.in.includes(r.status)) return false;
+      }
+      if (where.dueDate?.lt && !(r.dueDate < where.dueDate.lt)) return false;
+      if (where.dueDate?.gte && !(r.dueDate >= where.dueDate.gte)) return false;
+      if (where.paidAmount !== undefined) {
+        if (typeof where.paidAmount === 'number' && r.paidAmount !== where.paidAmount) return false;
+        if (where.paidAmount.gt !== undefined && !(r.paidAmount > where.paidAmount.gt)) return false;
+      }
+      return true;
+    };
+    return {
+      feeInstallment: {
+        findMany: vi.fn(async ({ where }: any) => rows.filter((r) => match(r, where)).map((r) => ({ ...r }))),
+      },
+      user: { findMany: vi.fn(async () => [{ id: 's1', name: 'One' }, { id: 's2', name: 'Two' }]) },
+      parentChild: { findMany: vi.fn(async () => links) },
+    } as any;
+  }
+  const svc = (links: any[] = []) => new FeesService(fakePrisma(links), realtime, audit, notifications, mail);
+
+  it('due today is due, not overdue; yesterday unpaid is overdue (derived, ignoring stale stored status)', () => {
+    expect(deriveInstallmentStatus(rows[0])).toBe('PARTIALLY_PAID');
+    expect(deriveInstallmentStatus(rows[1])).toBe('OVERDUE');
+    expect(deriveInstallmentStatus(rows[2])).toBe('PENDING');
+    expect(deriveInstallmentStatus(rows[3])).toBe('PAID');
+    expect(deriveInstallmentStatus(rows[4])).toBe('WAIVED');
+  });
+
+  it('outstanding excludes future/paid/waived and subtracts partial payments; totalRemaining includes future', () => {
+    const s1 = summarizeInstallments(rows.filter((r) => r.studentId === 's1'));
+    // (28333-14166) due today + 28334 overdue; future 28333 not outstanding.
+    expect(s1.outstanding).toBe(14167 + 28334);
+    expect(s1.totalRemaining).toBe(14167 + 28334 + 28333);
+    expect(s1.dueCount).toBe(2);
+    expect(s1.overdueCount).toBe(1); // due-today does not count as overdue
+  });
+
+  it('dues endpoint returns only due/overdue balances for a student', async () => {
+    const out = await svc().dues(tenant(Role.STUDENT), { ...user, id: 's1' });
+    expect(out.installments.map((i: any) => i.id).sort()).toEqual(['due-today', 'overdue']);
+    expect(out.totalDue).toBe(14167 + 28334);
+    expect(out.totalRemaining).toBe(14167 + 28334 + 28333);
+    expect(out.overdueCount).toBe(1);
+    expect(out.installments.find((i: any) => i.id === 'due-today')).toMatchObject({ balance: 14167, status: 'PARTIALLY_PAID' });
+  });
+
+  it('parent dues sum both children (due only, partials subtracted)', async () => {
+    const links = [{ childId: 's1' }, { childId: 's2' }];
+    const out = await svc(links).dues(tenant(Role.PARENT), { ...user, id: 'p1' });
+    expect(out.totalDue).toBe(14167 + 28334 + 15000);
+    expect(out.totalRemaining).toBe(14167 + 28334 + 28333 + 15000 + 20000);
+    expect(out.count).toBe(3);
+  });
+
+  it('institute outstanding equals the sum of student dues', async () => {
+    const institute = await svc().dues(tenant(Role.RECEPTIONIST), user);
+    const s1 = await svc().dues(tenant(Role.STUDENT), { ...user, id: 's1' });
+    const s2 = await svc().dues(tenant(Role.STUDENT), { ...user, id: 's2' });
+    expect(institute.totalDue).toBe(s1.totalDue + s2.totalDue);
+    expect(institute.totalRemaining).toBe(s1.totalRemaining + s2.totalRemaining);
+  });
+
+  it('installments status filter uses derived status (OVERDUE finds stale PENDING, excludes due-today)', async () => {
+    const overdue = await svc().installments(tenant(Role.ADMIN), user, 'OVERDUE');
+    expect(overdue.map((i: any) => i.id)).toEqual(['overdue']);
+    const partial = await svc().installments(tenant(Role.ADMIN), user, 'PARTIALLY_PAID');
+    expect(partial.map((i: any) => i.id).sort()).toEqual(['child2-due', 'due-today']);
   });
 });
 

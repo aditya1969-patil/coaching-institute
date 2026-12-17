@@ -110,7 +110,7 @@ export function StatusBadge({ status }: { status?: string | null }) {
   const variant =
     ["PAID", "PRESENT", "APPROVED", "ACTIVE", "CONVERTED", "RESOLVED", "SUBMITTED", "PRO", "COMPLETED"].includes(s) ? "success"
     : ["OVERDUE", "ABSENT", "REJECTED", "INACTIVE", "SUSPENDED"].includes(s) ? "destructive"
-    : ["PENDING", "PARTIAL", "LATE", "NEW", "FOLLOW_UP", "OPEN"].includes(s) ? "gold"
+    : ["PENDING", "PARTIAL", "PARTIALLY_PAID", "LATE", "NEW", "FOLLOW_UP", "OPEN"].includes(s) ? "gold"
     : "secondary";
   return <Badge variant={variant as never}>{titleCase(s || "—")}</Badge>;
 }

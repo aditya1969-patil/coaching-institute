@@ -52,7 +52,8 @@ export default function FeesPage() {
     ["fees", status],
     status === "ALL" ? "/fees/installments" : `/fees/installments?status=${status}`,
   );
-  const dues = useList<Installment>(["dues"], "/fees/dues");
+  const duesQuery = useOne<{ totalDue: number; totalRemaining: number; overdueCount: number; count: number; installments: Installment[] }>(["dues"], "/fees/dues");
+  const dues = { data: duesQuery.data?.installments, isLoading: duesQuery.isLoading, isError: duesQuery.isError, error: duesQuery.error, refetch: duesQuery.refetch };
   const payments = useList<Payment>(["payments"], "/fees/payments", canCollect);
   const discounts = useList<DiscountRequest>(["fees", "discounts"], "/fees/discount-requests", canCollect);
 
@@ -66,7 +67,10 @@ export default function FeesPage() {
   );
 
   const rows = (installments.data ?? []).filter((i) => instName(i).toLowerCase().includes(search.toLowerCase()));
-  const duesTotal = (dues.data ?? []).reduce((s, d) => s + balanceOf(d), 0);
+  // Backend is the source of truth: totalDue = outstanding (due + overdue
+  // balances only), totalRemaining also includes future instalments.
+  const duesTotal = duesQuery.data?.totalDue ?? (dues.data ?? []).reduce((s, d) => s + balanceOf(d), 0);
+  const totalRemaining = duesQuery.data?.totalRemaining;
   const collectedTotal = (payments.data ?? []).reduce((s, p) => s + p.amount, 0);
 
   async function payOnline(inst: Installment) {
@@ -111,7 +115,7 @@ export default function FeesPage() {
         action={canCollect ? <Button variant="outline" onClick={() => setDiscountOpen(true)}><Percent /> Request discount</Button> : undefined} />
 
       <div className="mb-6 grid gap-4 sm:grid-cols-3">
-        <StatCard label="Outstanding dues" value={inr(duesTotal)} icon={<Wallet />} sub={`${(dues.data ?? []).length} instalments due or overdue`} />
+        <StatCard label="Outstanding dues" value={inr(duesTotal)} icon={<Wallet />} sub={`${(dues.data ?? []).length} instalments due or overdue${totalRemaining !== undefined ? ` · ${inr(totalRemaining)} total remaining incl. future` : ""}`} />
         <StatCard label="Collected (listed payments)" value={canCollect ? inr(collectedTotal) : "—"} icon={<IndianRupee />} sub={canCollect ? `${(payments.data ?? []).length} payments` : "Visible to office staff"} />
         <StatCard label="Pending discounts" value={canCollect ? (discounts.data ?? []).filter((d) => d.status === "PENDING").length : "—"} icon={<Percent />} sub={isAdmin ? "Waiting for your approval" : "Owner/Admin approves"} />
       </div>
@@ -129,7 +133,7 @@ export default function FeesPage() {
             <SearchInput value={search} onChange={setSearch} placeholder="Search student…" />
             <div className="w-48">
               <SelectField value={status} onChange={setStatus} placeholder="All statuses"
-                options={[{ value: "ALL", label: "All statuses" }, ...["PENDING", "PARTIAL", "PAID", "OVERDUE"].map((s) => ({ value: s, label: titleCase(s) }))]} />
+                options={[{ value: "ALL", label: "All statuses" }, ...["PENDING", "PARTIALLY_PAID", "PAID", "OVERDUE"].map((s) => ({ value: s, label: titleCase(s) }))]} />
             </div>
           </div>
           <InstallmentTable rows={rows} loading={installments.isLoading} error={installments.isError ? (installments.error as Error)?.message : null}
@@ -141,7 +145,7 @@ export default function FeesPage() {
           <InstallmentTable rows={dues.data ?? []} loading={dues.isLoading} error={dues.isError ? (dues.error as Error)?.message : null}
             onRetry={() => dues.refetch()} canCollect={canCollect} isPayer={isPayer}
             onCollect={setCollecting} onRemind={(id) => remind.mutate(id)} reminding={remind.isPending} onPayOnline={payOnline}
-            emptyTitle="No dues" emptyDescription="Every instalment is paid up. Well done." />
+            emptyTitle="No dues" emptyDescription="No instalment is due yet. Future instalments appear under Instalments." />
         </TabsContent>
 
         {canCollect ? (
@@ -230,7 +234,9 @@ function InstallmentTable({ rows, loading, error, onRetry, canCollect, isPayer, 
       <TableBody>
         {rows.map((i) => {
           const balance = balanceOf(i);
-          const overdue = balance > 0 && new Date(i.dueDate) < new Date();
+          // Status is derived by the backend (due today = due, not overdue);
+          // do not recompute it from the clock here.
+          const overdue = i.status === "OVERDUE";
           return (
             <TableRow key={i.id}>
               <TableCell className="font-semibold">{instName(i)}</TableCell>
@@ -238,7 +244,7 @@ function InstallmentTable({ rows, loading, error, onRetry, canCollect, isPayer, 
               <TableCell>{inr(i.paidAmount ?? i.amount - balance)}</TableCell>
               <TableCell className="font-semibold">{inr(balance)}</TableCell>
               <TableCell className={overdue ? "font-semibold text-destructive" : ""}>{fmtDate(i.dueDate)}</TableCell>
-              <TableCell><StatusBadge status={overdue && i.status !== "PAID" ? "OVERDUE" : i.status} /></TableCell>
+              <TableCell><StatusBadge status={i.status} /></TableCell>
               <TableCell>
                 <div className="flex justify-end gap-1.5">
                   {canCollect && balance > 0 ? (

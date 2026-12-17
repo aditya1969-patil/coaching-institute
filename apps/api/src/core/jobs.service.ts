@@ -1,5 +1,6 @@
 import { Injectable, Logger } from '@nestjs/common';
 import { Cron, CronExpression } from '@nestjs/schedule';
+import { installmentBalance, isInstallmentOverdue } from '@coaching/shared';
 import { PrismaService } from '../prisma/prisma.service';
 import { NotificationsService } from './notifications.service';
 import { MailService } from './mail.service';
@@ -33,7 +34,10 @@ export class JobsService {
         take: 500,
       });
       for (const inst of due) {
-        if (inst.dueDate < new Date() && inst.status !== 'OVERDUE') {
+        if (installmentBalance(inst) <= 0) continue;
+        // Due today is not overdue: only mark OVERDUE once the due date's
+        // calendar day has fully passed.
+        if (isInstallmentOverdue(inst) && inst.status !== 'OVERDUE') {
           await this.prisma.feeInstallment.update({ where: { id: inst.id }, data: { status: 'OVERDUE' } });
         }
         const parents = await this.notifications.parentsOf(inst.instituteId, inst.studentId);
@@ -41,13 +45,13 @@ export class JobsService {
           [inst.studentId, ...parents],
           inst.instituteId,
           'Fee payment due',
-          `₹${inst.amount - inst.paidAmount} due by ${inst.dueDate.toDateString()}`,
+          `₹${installmentBalance(inst)} due by ${inst.dueDate.toDateString()}`,
           '/app/fees',
           'FEE',
         );
         const student = await this.prisma.user.findUnique({ where: { id: inst.studentId } });
         if (student) {
-          await this.mail.sendGeneric(student.email, 'Fee payment due', `₹${inst.amount - inst.paidAmount} is due by ${inst.dueDate.toDateString()}.`);
+          await this.mail.sendGeneric(student.email, 'Fee payment due', `₹${installmentBalance(inst)} is due by ${inst.dueDate.toDateString()}.`);
         }
       }
     } catch (e) {

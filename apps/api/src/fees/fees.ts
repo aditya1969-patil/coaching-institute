@@ -9,7 +9,10 @@ import { Transform } from 'class-transformer';
 import { IsEnum, IsInt, IsOptional, IsString, Max, MaxLength, Min } from 'class-validator';
 import { createHmac, timingSafeEqual } from 'crypto';
 import Razorpay from 'razorpay';
-import { DiscountStatus, InstallmentStatus, PaymentMethod, Role } from '@coaching/shared';
+import {
+  deriveInstallmentStatus, DiscountStatus, feeDayStart, feeDueCutoff, installmentBalance,
+  InstallmentStatus, isInstallmentDue, PaymentMethod, Role, summarizeInstallments,
+} from '@coaching/shared';
 import { PrismaService } from '../prisma/prisma.service';
 import { CurrentUser, Public, RequestUser, Roles, Tenant, TenantContext } from '../common/decorators';
 import { receiptNo } from '../common/helpers';
@@ -136,7 +139,14 @@ export class FeesService {
       ? await this.prisma.user.findMany({ where: { id: { in: ids } }, select: { id: true, name: true, email: true, phone: true } })
       : [];
     const byId = new Map(users.map((u) => [u.id, u]));
-    return rows.map((r) => ({ ...r, student: byId.get(r.studentId) ?? null, studentName: byId.get(r.studentId)?.name ?? null, balance: Math.max(0, r.amount - r.paidAmount) }));
+    const now = new Date();
+    return rows.map((r) => {
+      const base = { ...r, student: byId.get(r.studentId) ?? null, studentName: byId.get(r.studentId)?.name ?? null };
+      // Installment rows get the derived status/balance (stored status goes
+      // stale at midnight); payment rows have no dueDate/paidAmount.
+      if (r.dueDate === undefined || r.paidAmount === undefined) return base;
+      return { ...base, balance: installmentBalance(r), status: deriveInstallmentStatus(r, now) };
+    });
   }
 
   async installments(t: TenantContext, user: RequestUser, status?: string, studentId?: string, limit?: string, offset?: string) {
@@ -151,30 +161,65 @@ export class FeesService {
     }
     const visible = await feeVisibleStudentIds(this.prisma, user, t);
     if (studentId) await assertFeeStudentVisible(this.prisma, user, t, studentId);
+    // Status is derived on read, so a status filter must be translated to
+    // amount/paidAmount/dueDate conditions — filtering on the stored status
+    // misses installments that became overdue since they were last written.
+    const now = new Date();
+    const todayStart = feeDayStart(now);
+    const statusWhere: Record<string, any> = {
+      [InstallmentStatus.OVERDUE]: { dueDate: { lt: todayStart }, status: { notIn: ['PAID', 'WAIVED'] } },
+      [InstallmentStatus.PENDING]: { dueDate: { gte: todayStart }, paidAmount: 0, status: { notIn: ['PAID', 'WAIVED'] } },
+      [InstallmentStatus.PARTIALLY_PAID]: { dueDate: { gte: todayStart }, paidAmount: { gt: 0 }, status: { notIn: ['PAID', 'WAIVED'] } },
+      [InstallmentStatus.PAID]: { status: 'PAID' },
+      [InstallmentStatus.WAIVED]: { status: 'WAIVED' },
+    };
     const rows = await this.prisma.feeInstallment.findMany({
       where: {
         instituteId: t.instituteId,
-        ...(status ? { status: status as any } : {}),
+        ...(status ? statusWhere[status] : {}),
         ...(studentId ? { studentId } : visible ? { studentId: { in: visible } } : {}),
       },
       orderBy: { dueDate: 'asc' },
       take, skip,
     });
-    return this.enrich(rows);
+    const enriched = await this.enrich(rows);
+    // Balance > 0 cannot be expressed in the DB filter above; drop rows whose
+    // derived status does not match (e.g. fully paid but never marked PAID).
+    return status ? enriched.filter((r: any) => r.status === status) : enriched;
   }
 
+  /**
+   * Dues = unpaid installments whose due date is today or in the past.
+   * Future installments are excluded here; they only count towards
+   * totalRemaining. totalDue is the outstanding amount (due + overdue).
+   */
   async dues(t: TenantContext, user: RequestUser) {
     const visible = await feeVisibleStudentIds(this.prisma, user, t);
-    const rows = await this.prisma.feeInstallment.findMany({
-      where: {
-        instituteId: t.instituteId,
-        status: { in: ['PENDING', 'PARTIALLY_PAID', 'OVERDUE'] },
-        ...(visible ? { studentId: { in: visible } } : {}),
-      },
-      orderBy: { dueDate: 'asc' },
-    });
-    const enriched = await this.enrich(rows);
-    return { totalDue: enriched.reduce((s, r) => s + r.balance, 0), count: enriched.length, installments: enriched };
+    const now = new Date();
+    const scope = {
+      instituteId: t.instituteId,
+      status: { notIn: ['PAID', 'WAIVED'] as any },
+      ...(visible ? { studentId: { in: visible } } : {}),
+    };
+    const [rows, unpaid] = await Promise.all([
+      this.prisma.feeInstallment.findMany({
+        where: { ...scope, dueDate: { lt: feeDueCutoff(now) } },
+        orderBy: { dueDate: 'asc' },
+      }),
+      this.prisma.feeInstallment.findMany({
+        where: scope,
+        select: { amount: true, paidAmount: true, dueDate: true, status: true },
+      }),
+    ]);
+    const enriched = (await this.enrich(rows)).filter((r: any) => isInstallmentDue(r, now));
+    const summary = summarizeInstallments(unpaid, now);
+    return {
+      totalDue: summary.outstanding,
+      totalRemaining: summary.totalRemaining,
+      overdueCount: summary.overdueCount,
+      count: enriched.length,
+      installments: enriched,
+    };
   }
 
   /**
@@ -275,24 +320,25 @@ export class FeesService {
       where: { instituteId: t.instituteId, userId: dto.studentId, role: 'STUDENT', status: 'ACTIVE' },
     });
     if (!member) throw new NotFoundException('Student not found');
-    // Amount must be coverable by real outstanding balance (tenant-checked).
-    let outstanding: number;
+    // Amount must be coverable by the real remaining balance (tenant-checked).
+    // Unlike outstanding dues, a discount may also cover future installments.
+    let remaining: number;
     if (dto.installmentId) {
       const inst = await this.prisma.feeInstallment.findFirst({
         where: { id: dto.installmentId, instituteId: t.instituteId, studentId: dto.studentId },
       });
       if (!inst) throw new NotFoundException('Installment not found for this student');
-      outstanding = Math.max(0, inst.amount - inst.paidAmount);
+      remaining = installmentBalance(inst);
     } else {
       const rows = await this.prisma.feeInstallment.findMany({
         where: { instituteId: t.instituteId, studentId: dto.studentId, status: { in: ['PENDING', 'PARTIALLY_PAID', 'OVERDUE'] } },
         select: { amount: true, paidAmount: true },
       });
-      outstanding = rows.reduce((s, r) => s + Math.max(0, r.amount - r.paidAmount), 0);
+      remaining = rows.reduce((s, r) => s + installmentBalance(r), 0);
     }
-    if (outstanding <= 0) throw new BadRequestException('This student has no outstanding fee balance to discount');
-    if (dto.amount > outstanding) {
-      throw new BadRequestException(`Discount exceeds outstanding balance of ₹${outstanding}`);
+    if (remaining <= 0) throw new BadRequestException('This student has no remaining fee balance to discount');
+    if (dto.amount > remaining) {
+      throw new BadRequestException(`Discount exceeds remaining fee balance of ₹${remaining}`);
     }
     const d = await this.prisma.discountRequest.create({
       data: {

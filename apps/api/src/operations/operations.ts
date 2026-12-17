@@ -15,7 +15,7 @@ import { existsSync, mkdirSync } from 'node:fs';
 import { readFile, writeFile } from 'node:fs/promises';
 import { extname, join } from 'node:path';
 import { v2 as cloudinary } from 'cloudinary';
-import { InstituteStatus, Plan, Role } from '@coaching/shared';
+import { feeDayStart, feeDueCutoff, InstituteStatus, Plan, Role } from '@coaching/shared';
 import { PrismaService } from '../prisma/prisma.service';
 import { CurrentUser, NoTenant, Public, RequestUser, Roles, Tenant, TenantContext } from '../common/decorators';
 import { SuperAdminGuard } from '../common/guards';
@@ -150,7 +150,7 @@ export class OperationsService {
     const monthStart = new Date(now.getFullYear(), now.getMonth(), 1);
     const sixMonthsAgo = new Date(now.getFullYear(), now.getMonth() - 5, 1);
     const [
-      totalAgg, monthAgg, monthlyRows, duesRows, overdue,
+      totalAgg, monthAgg, monthlyRows, duesRows,
       students, teachers, batches, enquiries, attendanceGrouped, recentAdmissions,
     ] = await Promise.all([
       this.prisma.payment.aggregate({ where: { instituteId: t.instituteId }, _sum: { amount: true } }),
@@ -163,11 +163,19 @@ export class OperationsService {
         FROM "Payment"
         WHERE "instituteId" = ${t.instituteId} AND "createdAt" >= ${sixMonthsAgo}
         GROUP BY 1 ORDER BY 1`,
-      this.prisma.$queryRaw<{ dues: bigint | null }[]>`
-        SELECT SUM(GREATEST("amount" - "paidAmount", 0)) AS "dues"
+      // Outstanding dues = balances due today or earlier only; future
+      // installments count towards totalRemaining, never towards dues.
+      // Overdue = balance > 0 and due date strictly before today (derived,
+      // not the stale stored status).
+      this.prisma.$queryRaw<{ dues: bigint | null; totalRemaining: bigint | null; overdue: bigint }[]>`
+        SELECT
+          SUM(CASE WHEN "dueDate" < ${feeDueCutoff(now)}
+                   THEN GREATEST("amount" - "paidAmount", 0) ELSE 0 END) AS "dues",
+          SUM(GREATEST("amount" - "paidAmount", 0)) AS "totalRemaining",
+          COUNT(CASE WHEN "dueDate" < ${feeDayStart(now)} AND "amount" > "paidAmount"
+                     THEN 1 END) AS "overdue"
         FROM "FeeInstallment"
         WHERE "instituteId" = ${t.instituteId} AND "status"::text NOT IN ('PAID', 'WAIVED')`,
-      this.prisma.feeInstallment.count({ where: { instituteId: t.instituteId, status: 'OVERDUE' } }),
       this.prisma.membership.count({ where: { instituteId: t.instituteId, role: 'STUDENT', status: 'ACTIVE' } }),
       this.prisma.membership.count({ where: { instituteId: t.instituteId, role: 'TEACHER', status: 'ACTIVE' } }),
       this.prisma.batch.count({ where: { instituteId: t.instituteId, isActive: true } }),
@@ -200,7 +208,8 @@ export class OperationsService {
       totalCollected: totalAgg._sum.amount ?? 0,
       collectedThisMonth: monthAgg._sum.amount ?? 0,
       totalDues: Number(duesRows[0]?.dues ?? 0),
-      overdueInstallments: overdue,
+      totalRemaining: Number(duesRows[0]?.totalRemaining ?? 0),
+      overdueInstallments: Number(duesRows[0]?.overdue ?? 0),
       attendancePercentage: attendancePct,
       attendancePercent: attendancePct,
       totalStudents: students,
