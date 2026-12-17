@@ -7,7 +7,7 @@ import { Throttle } from '@nestjs/throttler';
 import { Transform } from 'class-transformer';
 import { IsDateString, IsEnum, IsNumber, IsOptional, IsString, Max, MaxLength, Min } from 'class-validator';
 import { randomBytes } from 'node:crypto';
-import { Audience, DoubtStatus, MaterialType, Role } from '@coaching/shared';
+import { Audience, DoubtStatus, instituteCalendarDate, MaterialType, Role } from '@coaching/shared';
 import { PrismaService } from '../prisma/prisma.service';
 import { CurrentUser, NoTenant, RequestUser, Roles, Tenant, TenantContext } from '../common/decorators';
 import { enrolledBatchIds, visibleStudentIds } from '../common/scope';
@@ -171,30 +171,56 @@ export class LearningService {
         instituteId: t.instituteId,
         ...(scope ? { OR: [{ batchId: null }, { batchId: { in: scope } }] } : {}),
       },
-      include: { batch: { select: { id: true, name: true } }, submissions: true },
+      include: {
+        batch: { select: { id: true, name: true } },
+        // PR6 item 4: submissions carried no student, so the UI fell back to
+        // the literal word "Student" for every submitter.
+        submissions: { include: { student: { select: { id: true, name: true } } } },
+      },
       orderBy: { createdAt: 'desc' },
       ...page(limit, offset),
     });
+    const named = rows.map((h) => ({
+      ...h,
+      submissions: h.submissions.map((sub: any) => ({ ...sub, studentName: sub.student?.name ?? null })),
+    }));
     if (t.role === Role.STUDENT) {
-      return rows.map((h) => ({ ...h, submissions: h.submissions.filter((s) => s.studentId === user.id), mySubmission: h.submissions.find((s) => s.studentId === user.id) ?? null }));
+      return named.map((h) => ({ ...h, submissions: h.submissions.filter((s) => s.studentId === user.id), mySubmission: h.submissions.find((s) => s.studentId === user.id) ?? null }));
     }
     if (t.role === Role.PARENT) {
       const visible = (await visibleStudentIds(this.prisma, user, t)) ?? [];
-      return rows.map((h) => ({ ...h, submissions: h.submissions.filter((s) => visible.includes(s.studentId)) }));
+      return named.map((h) => ({ ...h, submissions: h.submissions.filter((s) => visible.includes(s.studentId)) }));
     }
-    return rows;
+    return named;
   }
   async createHomework(t: TenantContext, user: RequestUser, dto: HomeworkDto) {
     if (!dto.title) throw new BadRequestException('title is required');
     await this.assertOwnBatch(t, dto.batchId);
-    // FORM-15: a due date in the past is a data-entry error, reject it.
-    if (dto.dueAt && new Date(dto.dueAt).getTime() < Date.now() - 5 * 60_000) {
-      throw new BadRequestException('dueAt cannot be in the past');
+    // PR6 item 4: due date is required end-to-end — homework without one
+    // showed no deadline and could never be overdue.
+    if (!dto.dueAt) throw new BadRequestException('dueAt (due date) is required');
+    // Accept a calendar date (YYYY-MM-DD, stored as UTC midnight of that
+    // institute date) or a full timestamp; reject institute-past dates.
+    let dueAt: Date;
+    if (/^\d{4}-\d{2}-\d{2}$/.test(dto.dueAt)) {
+      const [y, m, d] = dto.dueAt.split('-').map(Number);
+      dueAt = new Date(Date.UTC(y, m - 1, d));
+      if (dueAt.toISOString().slice(0, 10) !== dto.dueAt) {
+        throw new BadRequestException('dueAt must be a valid date');
+      }
+      if (dto.dueAt < instituteCalendarDate()) {
+        throw new BadRequestException('dueAt cannot be in the past');
+      }
+    } else {
+      dueAt = new Date(dto.dueAt);
+      if (Number.isNaN(dueAt.getTime()) || instituteCalendarDate(dueAt) < instituteCalendarDate()) {
+        throw new BadRequestException('dueAt cannot be in the past');
+      }
     }
     const h = await this.prisma.homework.create({
       data: {
         instituteId: t.instituteId, title: dto.title, description: dto.description,
-        batchId: dto.batchId || null, dueAt: dto.dueAt ? new Date(dto.dueAt) : undefined, createdById: user.id,
+        batchId: dto.batchId || null, dueAt, createdById: user.id,
       },
     });
     let studentIds: string[] = [];
@@ -395,9 +421,34 @@ export class LearningService {
       where: { instituteId: t.instituteId, userId: dto.studentId, role: 'STUDENT', status: 'ACTIVE' },
     });
     if (!member) throw new NotFoundException('Student not found');
-    if (dto.courseId) {
-      const course = await this.prisma.course.findFirst({ where: { id: dto.courseId, instituteId: t.instituteId } });
+    // PR6 item 3: the certificate course must be a course the student is
+    // actually enrolled in (via batch). Previously any course could be
+    // picked, so a JEE student got a Foundation certificate.
+    const enrollments = await this.prisma.enrollment.findMany({
+      where: { instituteId: t.instituteId, studentId: dto.studentId },
+      include: { batch: { select: { courseId: true, course: { select: { id: true, name: true } } } } },
+    });
+    const enrolledCourses = [...new Map(
+      enrollments.map((e) => e.batch.course).filter(Boolean).map((c: any) => [c.id, c]),
+    ).values()] as { id: string; name: string }[];
+    let courseId = dto.courseId;
+    if (courseId) {
+      const course = await this.prisma.course.findFirst({ where: { id: courseId, instituteId: t.instituteId } });
       if (!course) throw new NotFoundException('Course not found');
+      if (!enrolledCourses.some((c) => c.id === courseId)) {
+        throw new BadRequestException(
+          `This student is not enrolled in ${course.name}` +
+          (enrolledCourses.length ? ` (enrolled in: ${enrolledCourses.map((c) => c.name).join(', ')})` : ' (no batch enrolment yet)'),
+        );
+      }
+    } else if (enrolledCourses.length === 1) {
+      courseId = enrolledCourses[0].id;
+    } else if (enrolledCourses.length === 0) {
+      throw new BadRequestException('This student has no batch enrolment, so no course can be certified. Enrol them in a batch first.');
+    } else {
+      throw new BadRequestException(
+        `Select which course to certify (student is enrolled in: ${enrolledCourses.map((c) => c.name).join(', ')})`,
+      );
     }
     // PUB-08: 20 hex chars (80-bit) instead of 10 — guessing is infeasible,
     // and lookup is rate-limited at the route.
@@ -406,7 +457,7 @@ export class LearningService {
       try {
         cert = await this.prisma.certificate.create({
           data: {
-            instituteId: t.instituteId, studentId: dto.studentId, courseId: dto.courseId || null,
+            instituteId: t.instituteId, studentId: dto.studentId, courseId: courseId || null,
             certificateNo: `CERT-${randomBytes(10).toString('hex').toUpperCase()}`,
             title: dto.title || 'Certificate of Completion', issuedById: user.id,
           },
@@ -430,7 +481,13 @@ export class LearningService {
         instituteId: t.instituteId,
         studentId: visible !== null ? { in: visible } : user.id,
       },
-      include: { course: { select: { id: true, name: true } }, institute: { select: { id: true, name: true } } },
+      // PR6 item 3: student was missing here, so Student/Parent view
+      // rendered the literal fallback name "Student".
+      include: {
+        student: { select: { id: true, name: true } },
+        course: { select: { id: true, name: true } },
+        institute: { select: { id: true, name: true } },
+      },
       orderBy: { issuedAt: 'desc' },
       ...page(limit, offset),
     });

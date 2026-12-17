@@ -13,19 +13,18 @@ import { Textarea } from "@/components/ui/textarea";
 import { api, asList } from "@/lib/api";
 import { useApiMutation, useList } from "@/lib/hooks";
 import { useRole } from "@/lib/store";
-import { fmtDate } from "@/lib/utils";
+import { fmtDate, instituteCalendarDate } from "@/lib/utils";
 
 interface Submission {
   id: string; text?: string | null; fileUrl?: string | null; marks?: number | null;
   feedback?: string | null; status?: string; student?: { name?: string; user?: { name: string } }; studentName?: string;
 }
 interface Homework {
-  id: string; title: string; description?: string | null; dueDate?: string | null; dueAt?: string | null; maxMarks?: number;
-  batch?: { name: string } | null; subject?: { name: string } | null;
+  id: string; title: string; description?: string | null; dueDate?: string | null; dueAt?: string | null;
+  batch?: { name: string } | null;
   submissions?: Submission[]; mySubmission?: Submission | null;
 }
 interface Batch { id: string; name: string }
-interface Subject { id: string; name: string }
 
 export default function HomeworkPage() {
   const role = useRole();
@@ -37,7 +36,6 @@ export default function HomeworkPage() {
 
   const homework = useList<Homework>(["homework"], "/homework");
   const batches = useList<Batch>(["batches"], "/batches", isTeacher);
-  const subjects = useList<Subject>(["subjects", "all"], "/subjects", isTeacher);
 
   return (
     <div>
@@ -55,7 +53,7 @@ export default function HomeworkPage() {
             const subs = asList<Submission>(hw.submissions ?? []);
             const mine = hw.mySubmission ?? subs[0];
             const due = hw.dueAt ?? hw.dueDate;
-            const overdue = due && new Date(due) < new Date();
+            const overdue = due ? due.slice(0, 10) < instituteCalendarDate() : false;
             return (
               <Card key={hw.id}>
                 <CardHeader>
@@ -65,9 +63,8 @@ export default function HomeworkPage() {
                       <div>
                         <CardTitle className="text-base">{hw.title}</CardTitle>
                         <p className="mt-0.5 text-xs text-muted-foreground">
-                          {[hw.subject?.name, hw.batch?.name].filter(Boolean).join(" · ")}
+                          {hw.batch?.name ?? ""}
                           {due ? ` · Due ${fmtDate(due)}` : ""}
-                          {hw.maxMarks ? ` · ${hw.maxMarks} marks` : ""}
                         </p>
                       </div>
                     </div>
@@ -82,7 +79,7 @@ export default function HomeworkPage() {
                         <div className="flex items-center justify-between">
                           <StatusBadge status={mine.marks !== null && mine.marks !== undefined ? "GRADED" : "SUBMITTED"} />
                           {mine.marks !== null && mine.marks !== undefined ? (
-                            <span className="font-bold">{mine.marks}{hw.maxMarks ? ` / ${hw.maxMarks}` : ""}</span>
+                            <span className="font-bold">{mine.marks} marks</span>
                           ) : null}
                         </div>
                         {mine.feedback ? <p className="mt-2 text-muted-foreground">Teacher feedback: {mine.feedback}</p> : null}
@@ -111,7 +108,23 @@ export default function HomeworkPage() {
                       </ul>
                     )
                   ) : null}
-                  {role === "PARENT" ? <p className="text-muted-foreground">Submissions and marks are visible in your child&apos;s login and notifications.</p> : null}
+                  {role === "PARENT" ? (
+                    subs.length === 0 ? <p className="text-muted-foreground">Not submitted yet.</p> : (
+                      <ul className="divide-y">
+                        {subs.map((sub) => (
+                          <li key={sub.id} className="py-2.5">
+                            <div className="flex items-center justify-between gap-3">
+                              <p className="font-medium">{sub.studentName ?? sub.student?.name ?? "Your child"}</p>
+                              {sub.marks !== null && sub.marks !== undefined
+                                ? <Badge variant="success">{sub.marks} marks</Badge>
+                                : <Badge variant="gold">Submitted — not graded yet</Badge>}
+                            </div>
+                            {sub.feedback ? <p className="mt-1 text-xs text-muted-foreground">Teacher feedback: {sub.feedback}</p> : null}
+                          </li>
+                        ))}
+                      </ul>
+                    )
+                  ) : null}
                 </CardContent>
               </Card>
             );
@@ -119,24 +132,23 @@ export default function HomeworkPage() {
         </div>
       )}
 
-      <CreateHomeworkDialog open={createOpen} onOpenChange={setCreateOpen}
-        batches={batches.data ?? []} subjects={subjects.data ?? []} />
+      <CreateHomeworkDialog open={createOpen} onOpenChange={setCreateOpen} batches={batches.data ?? []} />
       {submitting ? <SubmitDialog homework={submitting} onClose={() => setSubmitting(null)} /> : null}
       {grading ? <GradeDialog homework={grading.hw} submission={grading.sub} onClose={() => setGrading(null)} /> : null}
     </div>
   );
 }
 
-function CreateHomeworkDialog({ open, onOpenChange, batches, subjects }: {
-  open: boolean; onOpenChange: (o: boolean) => void; batches: Batch[]; subjects: Subject[];
+function CreateHomeworkDialog({ open, onOpenChange, batches }: {
+  open: boolean; onOpenChange: (o: boolean) => void; batches: Batch[];
 }) {
-  const [form, setForm] = React.useState({ title: "", description: "", batchId: "", subjectId: "", dueDate: "", maxMarks: "10" });
+  const [form, setForm] = React.useState({ title: "", description: "", batchId: "", dueDate: "" });
   const create = useApiMutation(
     () => api("/homework", {
       body: {
         title: form.title, description: form.description || undefined,
         batchId: form.batchId || undefined,
-        dueAt: form.dueDate ? new Date(form.dueDate).toISOString() : undefined,
+        dueAt: form.dueDate,
       },
     }),
     { invalidate: [["homework"]], success: "Homework assigned", onSuccess: () => onOpenChange(false) },
@@ -148,6 +160,8 @@ function CreateHomeworkDialog({ open, onOpenChange, batches, subjects }: {
         <form method="post" className="space-y-4" onSubmit={(e) => {
           e.preventDefault();
           if (form.title.trim().length < 3) return toast.error("Enter a homework title");
+          if (!form.dueDate) return toast.error("Select a due date");
+          if (form.dueDate < instituteCalendarDate()) return toast.error("Due date cannot be in the past");
           create.mutate(undefined as never);
         }}>
           <Field label="Title"><Input value={form.title} onChange={(e) => setForm({ ...form, title: e.target.value })} placeholder="e.g. DPP-4: Rotational Mechanics Q1–20" required /></Field>
@@ -157,12 +171,7 @@ function CreateHomeworkDialog({ open, onOpenChange, batches, subjects }: {
               <SelectField value={form.batchId} onChange={(v) => setForm({ ...form, batchId: v })} placeholder="Select batch"
                 options={batches.map((b) => ({ value: b.id, label: b.name }))} />
             </Field>
-            <Field label="Subject">
-              <SelectField value={form.subjectId} onChange={(v) => setForm({ ...form, subjectId: v })} placeholder="Select subject"
-                options={subjects.map((s) => ({ value: s.id, label: s.name }))} />
-            </Field>
-            <Field label="Due date"><Input type="date" value={form.dueDate} onChange={(e) => setForm({ ...form, dueDate: e.target.value })} /></Field>
-            <Field label="Max marks"><Input type="number" min={1} value={form.maxMarks} onChange={(e) => setForm({ ...form, maxMarks: e.target.value })} /></Field>
+            <Field label="Due date"><Input type="date" min={instituteCalendarDate()} value={form.dueDate} onChange={(e) => setForm({ ...form, dueDate: e.target.value })} required /></Field>
           </div>
           <DialogFooter>
             <Button type="button" variant="outline" onClick={() => onOpenChange(false)}>Cancel</Button>
@@ -229,7 +238,7 @@ function GradeDialog({ homework, submission, onClose }: { homework: Homework; su
     <Dialog open onOpenChange={(o) => !o && onClose()}>
       <DialogContent>
         <DialogHeader>
-          <DialogTitle>Grade submission</DialogTitle>
+          <DialogTitle>Grade submission — {homework.title}</DialogTitle>
         </DialogHeader>
         <div className="space-y-4">
           <div className="rounded-lg bg-secondary/60 p-4 text-sm">
@@ -242,10 +251,9 @@ function GradeDialog({ homework, submission, onClose }: { homework: Homework; su
           <form method="post" className="space-y-4" onSubmit={(e) => {
             e.preventDefault();
             if (marks === "" || Number.isNaN(Number(marks))) return toast.error("Enter marks");
-            if (homework.maxMarks && Number(marks) > homework.maxMarks) return toast.error(`Marks cannot exceed ${homework.maxMarks}`);
             grade.mutate(undefined as never);
           }}>
-            <Field label={`Marks${homework.maxMarks ? ` (out of ${homework.maxMarks})` : ""}`}>
+            <Field label="Marks">
               <Input type="number" step="0.5" min={0} value={marks} onChange={(e) => setMarks(e.target.value)} required />
             </Field>
             <Field label="Feedback"><Textarea value={feedback} onChange={(e) => setFeedback(e.target.value)} placeholder="What was good, what to revise…" /></Field>

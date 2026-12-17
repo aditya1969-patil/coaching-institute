@@ -69,7 +69,7 @@ export default function ReportsPage() {
             <StatCard label="Collected" value={inr(num(o.totalCollected ?? o.collections))} icon={<IndianRupee />} />
             <StatCard label="Outstanding dues" value={inr(num(o.totalDues ?? o.dues))} icon={<Wallet />} sub={o.totalRemaining !== undefined ? `${inr(num(o.totalRemaining))} total remaining incl. future` : undefined} />
             <StatCard label="Admissions" value={num(o.totalAdmissions ?? o.admissions) || "—"} icon={<UserCheck />} />
-            <StatCard label="Attendance" value={o.attendancePercent !== undefined ? `${num(o.attendancePercent).toFixed(0)}%` : "—"} icon={<CalendarCheck />} />
+            <StatCard label="Attendance" value={o.attendancePercent !== undefined && o.attendancePercent !== null ? `${num(o.attendancePercent).toFixed(0)}%` : "No data yet"} icon={<CalendarCheck />} />
           </div>
 
           {!hasCharts ? (

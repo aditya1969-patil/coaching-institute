@@ -20,7 +20,7 @@ interface Certificate {
   student?: { name?: string; user?: { name: string } }; studentName?: string;
   course?: { name: string } | null; institute?: { name: string } | null;
 }
-interface Student { id: string; name?: string; email?: string; user?: { name: string; email: string } }
+interface Student { id: string; name?: string; email?: string; user?: { name: string; email: string }; courses?: Course[]; course?: Course | null }
 interface Course { id: string; name: string }
 
 const certName = (c: Certificate) => c.student?.user?.name ?? c.student?.name ?? c.studentName ?? "Student";
@@ -31,6 +31,7 @@ export default function CertificatesPage() {
   const [issueOpen, setIssueOpen] = React.useState(false);
   const [verifyId, setVerifyId] = React.useState("");
   const [verified, setVerified] = React.useState<Certificate | null>(null);
+  const [verifying, setVerifying] = React.useState(false);
   const [viewing, setViewing] = React.useState<Certificate | null>(null);
 
   const mine = useList<Certificate>(["certificates", "mine"], "/certificates/mine", !canIssue);
@@ -39,13 +40,19 @@ export default function CertificatesPage() {
 
   async function verify() {
     if (!verifyId.trim()) return toast.error("Paste a certificate ID to verify");
+    // Clear any previous result BEFORE checking — a stale "Genuine" banner
+    // must never sit next to a different (possibly fake) ID being verified.
+    setVerified(null);
+    setVerifying(true);
     try {
-      const cert = await api<Certificate>(`/certificates/${verifyId.trim()}`);
+      const cert = await api<Certificate>(`/certificates/${encodeURIComponent(verifyId.trim())}`);
       setVerified(cert);
       toast.success("Certificate is genuine");
     } catch {
       setVerified(null);
       toast.error("No certificate found with that ID");
+    } finally {
+      setVerifying(false);
     }
   }
 
@@ -57,10 +64,10 @@ export default function CertificatesPage() {
       <Card className="mb-6"><CardContent className="flex flex-wrap items-end gap-3 p-5">
         <div className="min-w-64 flex-1">
           <Field label="Verify a certificate">
-            <Input value={verifyId} onChange={(e) => setVerifyId(e.target.value)} placeholder="Paste certificate ID…" />
+            <Input value={verifyId} onChange={(e) => { setVerifyId(e.target.value); setVerified(null); }} placeholder="Paste certificate ID…" />
           </Field>
         </div>
-        <Button variant="outline" onClick={verify}><Search /> Verify</Button>
+        <Button variant="outline" onClick={verify} loading={verifying}><Search /> Verify</Button>
         {verified ? (
           <p className="flex w-full items-center gap-2 rounded-lg bg-success/10 p-3 text-sm font-medium text-success">
             <BadgeCheck className="h-5 w-5" />
@@ -130,7 +137,10 @@ function IssueDialog({ open, onOpenChange }: { open: boolean; onOpenChange: (o: 
   const [studentId, setStudentId] = React.useState("");
   const [courseId, setCourseId] = React.useState("");
   const students = useList<Student>(["students", "cert", search], `/students${search ? `?search=${encodeURIComponent(search)}` : ""}`, open);
-  const courses = useList<Course>(["courses"], "/courses", open);
+  const selectedStudent = (students.data ?? []).find((s) => s.id === studentId);
+  // Only courses the student is enrolled in (via batch) can be certified —
+  // the API rejects anything else, so don't offer it here either.
+  const enrolledCourses = selectedStudent?.courses ?? (selectedStudent?.course ? [selectedStudent.course] : []);
   const issue = useApiMutation(
     () => api("/certificates", { body: { studentId, courseId } }),
     { invalidate: [["certificates"]], success: "Certificate issued", onSuccess: () => onOpenChange(false) },
@@ -142,17 +152,19 @@ function IssueDialog({ open, onOpenChange }: { open: boolean; onOpenChange: (o: 
         <form method="post" className="space-y-4" onSubmit={(e) => {
           e.preventDefault();
           if (!studentId) return toast.error("Select a student");
+          if (!enrolledCourses.length) return toast.error("This student has no batch enrolment, so no course can be certified yet");
           if (!courseId) return toast.error("Select a course");
           issue.mutate(undefined as never);
         }}>
           <Field label="Find student"><SearchInput value={search} onChange={setSearch} /></Field>
           <Field label="Student">
-            <SelectField value={studentId} onChange={setStudentId} placeholder="Select student"
+            <SelectField value={studentId} onChange={(v) => { setStudentId(v); setCourseId(""); }} placeholder="Select student"
               options={(students.data ?? []).map((s) => ({ value: s.id, label: `${s.user?.name ?? s.name} · ${s.user?.email ?? s.email ?? ""}` }))} />
           </Field>
-          <Field label="Course">
-            <SelectField value={courseId} onChange={setCourseId} placeholder="Select course"
-              options={(courses.data ?? []).map((c) => ({ value: c.id, label: c.name }))} />
+          <Field label="Course (student's enrolled course)">
+            <SelectField value={courseId} onChange={setCourseId}
+              placeholder={studentId && !enrolledCourses.length ? "No batch enrolment — enrol first" : "Select course"}
+              options={enrolledCourses.map((c) => ({ value: c.id, label: c.name }))} />
           </Field>
           <DialogFooter>
             <Button type="button" variant="outline" onClick={() => onOpenChange(false)}>Cancel</Button>

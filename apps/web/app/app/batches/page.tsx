@@ -121,9 +121,13 @@ function BatchDialog({ batch, courses, teachers, onClose }: {
         capacity: Number(form.capacity) || undefined, room: form.room || undefined, mode: form.mode,
         days, startTime: form.startTime, endTime: form.endTime,
       };
-      return batch ? api(`/batches/${batch.id}`, { method: "PATCH", body }) : api("/batches", { body });
+      return batch ? api<{ timetableWarnings?: string[] }>(`/batches/${batch.id}`, { method: "PATCH", body }) : api<{ timetableWarnings?: string[] }>("/batches", { body });
     },
-    { invalidate: [["batches"]], success: batch ? "Batch updated" : "Batch created", onSuccess: onClose },
+    { invalidate: [["batches"], ["timetable"]], success: batch ? "Batch updated" : "Batch created",
+      onSuccess: (data: { timetableWarnings?: string[] }) => {
+        (data?.timetableWarnings ?? []).forEach((w) => toast.warning(w));
+        onClose();
+      } },
   );
   return (
     <>

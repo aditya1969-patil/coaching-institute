@@ -15,7 +15,7 @@ import { existsSync, mkdirSync } from 'node:fs';
 import { readFile, writeFile } from 'node:fs/promises';
 import { extname, join } from 'node:path';
 import { v2 as cloudinary } from 'cloudinary';
-import { feeDayStart, feeDueCutoff, InstituteStatus, Plan, Role } from '@coaching/shared';
+import { attendancePercentage, feeDayStart, feeDueCutoff, instituteCalendarDate, InstituteStatus, Plan, Role } from '@coaching/shared';
 import { PrismaService } from '../prisma/prisma.service';
 import { CurrentUser, NoTenant, Public, RequestUser, Roles, Tenant, TenantContext } from '../common/decorators';
 import { SuperAdminGuard } from '../common/guards';
@@ -147,8 +147,12 @@ export class OperationsService {
   // aggregated in the DB — no loading all payments/installments/attendance.
   async overview(t: TenantContext) {
     const now = new Date();
-    const monthStart = new Date(now.getFullYear(), now.getMonth(), 1);
-    const sixMonthsAgo = new Date(now.getFullYear(), now.getMonth() - 5, 1);
+    // Month boundaries in the institute timezone (PR6 item 7), not server
+    // local time: IST midnight is 18:30 UTC the previous day.
+    const [iy, im] = instituteCalendarDate(now).split('-').map(Number);
+    const IST_OFFSET_MS = 5.5 * 3600 * 1000;
+    const monthStart = new Date(Date.UTC(iy, im - 1, 1) - IST_OFFSET_MS);
+    const sixMonthsAgo = new Date(Date.UTC(iy, im - 6, 1) - IST_OFFSET_MS);
     const [
       totalAgg, monthAgg, monthlyRows, duesRows,
       students, teachers, batches, enquiries, attendanceGrouped, recentAdmissions,
@@ -158,8 +162,8 @@ export class OperationsService {
         where: { instituteId: t.instituteId, createdAt: { gte: monthStart } },
         _sum: { amount: true },
       }),
-      this.prisma.$queryRaw<{ month: Date; total: bigint }[]>`
-        SELECT date_trunc('month', "createdAt") AS "month", SUM("amount") AS "total"
+      this.prisma.$queryRaw<{ month: string; total: bigint }[]>`
+        SELECT to_char("createdAt" AT TIME ZONE 'Asia/Kolkata', 'YYYY-MM') AS "month", SUM("amount") AS "total"
         FROM "Payment"
         WHERE "instituteId" = ${t.instituteId} AND "createdAt" >= ${sixMonthsAgo}
         GROUP BY 1 ORDER BY 1`,
@@ -187,21 +191,20 @@ export class OperationsService {
         where: { instituteId: t.instituteId, role: 'STUDENT', createdAt: { gte: monthStart } },
       }),
     ]);
-    const monthlyByKey = new Map(
-      monthlyRows.map((r) => [`${r.month.getFullYear()}-${r.month.getMonth()}`, Number(r.total)]),
-    );
+    const monthlyByKey = new Map(monthlyRows.map((r) => [r.month, Number(r.total)]));
     const monthly: { month: string; amount: number }[] = [];
     for (let i = 5; i >= 0; i--) {
-      const d = new Date(now.getFullYear(), now.getMonth() - i, 1);
+      const d = new Date(Date.UTC(iy, im - 1 - i, 1));
+      const key = d.toISOString().slice(0, 7);
       monthly.push({
-        month: d.toLocaleString('en-IN', { month: 'short' }),
-        amount: monthlyByKey.get(`${d.getFullYear()}-${d.getMonth()}`) ?? 0,
+        month: d.toLocaleString('en-IN', { month: 'short', timeZone: 'UTC' }),
+        amount: monthlyByKey.get(key) ?? 0,
       });
     }
     const attendanceTotal = attendanceGrouped.reduce((s, g) => s + g._count, 0);
     const attendanceAbsent = attendanceGrouped.find((g) => g.status === 'ABSENT')?._count ?? 0;
     const attendancePresent = attendanceTotal - attendanceAbsent;
-    const attendancePct = attendanceTotal ? Math.round((attendancePresent / attendanceTotal) * 100) : 100;
+    const attendancePct = attendancePercentage(attendanceTotal, attendancePresent);
     return {
       students, teachers, batches, newEnquiries: enquiries,
       admissionsThisMonth: recentAdmissions,
