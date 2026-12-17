@@ -4,7 +4,7 @@
  * negative-marking grading + rank/percentile, fee partial collect + receipt, OTP flow.
  */
 import { describe, expect, it, vi } from 'vitest';
-import { ForbiddenException, NotFoundException } from '@nestjs/common';
+import { ForbiddenException, NotFoundException, UnauthorizedException } from '@nestjs/common';
 import { Role } from '@coaching/shared';
 import { TenantGuard, RolesGuard } from '../src/common/guards';
 import { assertPlanCap } from '../src/common/scope';
@@ -14,13 +14,23 @@ import { BillingService, FeesService, verifyRazorpaySignature } from '../src/fee
 import { sniffUpload } from '../src/operations/operations';
 import { secretProblem } from '../src/common/env';
 import { AuthService } from '../src/auth/auth.service';
+import { MembersService } from '../src/members/members';
 import { sha256 } from '../src/common/helpers';
 import { createHmac } from 'crypto';
 
 // Refresh-token hashing requires a strong secret (no fallback, AUTH-20).
 process.env.JWT_ACCESS_SECRET = 'unit-test-access-secret-0123456789abcdef';
 process.env.JWT_REFRESH_SECRET = 'unit-test-refresh-secret-0123456789abcde';
-const realtime: any = { changed: vi.fn(), notifyUser: vi.fn(), disconnectUser: vi.fn() };
+const realtime: any = {
+  changed: vi.fn(),
+  notifyUser: vi.fn(),
+  disconnectUser: vi.fn(),
+  // MembersService awaits these on role/status changes (RT-06); the real
+  // gateway implements them, so the mock must too or update() throws.
+  syncUserRooms: vi.fn().mockResolvedValue(undefined),
+  evictFromInstitute: vi.fn().mockResolvedValue(undefined),
+  evictUser: vi.fn().mockResolvedValue(undefined),
+};
 const push: any = { removeUserSubscriptions: vi.fn(), sendToUsers: vi.fn() };
 const audit: any = { log: vi.fn() };
 const notifications: any = { notify: vi.fn(), notifyRoles: vi.fn(), parentsOf: vi.fn().mockResolvedValue([]) };
@@ -249,6 +259,100 @@ describe('auth OTP flow', () => {
   });
 });
 
+describe('Google exchange code (one-time session handoff)', () => {
+  function googleSvc() {
+    const store: any = {
+      user: {
+        id: 'u1', email: 'g@test.dev', name: 'Google User', googleId: 'gid1',
+        passwordHash: null, emailVerified: true, isSuperAdmin: false, tokenVersion: 0,
+      },
+      codes: [] as any[],
+    };
+    let seq = 0;
+    const prisma: any = {
+      user: {
+        findUnique: vi.fn().mockImplementation(() => Promise.resolve(store.user)),
+      },
+      otpCode: {
+        create: vi.fn().mockImplementation(({ data }: any) => {
+          const record = { id: `c${++seq}`, attempts: 0, usedAt: null, ...data };
+          store.codes.push(record);
+          return Promise.resolve(record);
+        }),
+        findFirst: vi.fn().mockImplementation(({ where }: any) =>
+          Promise.resolve(
+            store.codes.find(
+              (c: any) =>
+                c.codeHash === where.codeHash &&
+                c.purpose === where.purpose &&
+                !c.usedAt &&
+                c.expiresAt > new Date(),
+            ) ?? null,
+          ),
+        ),
+        updateMany: vi.fn().mockImplementation(({ where, data }: any) => {
+          let count = 0;
+          for (const c of store.codes) {
+            const matches =
+              (where.id === undefined || c.id === where.id) &&
+              (where.userId === undefined || c.userId === where.userId) &&
+              (where.purpose === undefined || c.purpose === where.purpose) &&
+              (where.usedAt === undefined || c.usedAt === where.usedAt);
+            if (matches) { Object.assign(c, data); count += 1; }
+          }
+          return Promise.resolve({ count });
+        }),
+      },
+      membership: { findMany: vi.fn().mockResolvedValue([]) },
+      refreshToken: { create: vi.fn().mockResolvedValue({}) },
+    };
+    const jwt: any = { signAsync: vi.fn().mockResolvedValue('access-token') };
+    return { svc: new AuthService(prisma, jwt, mail, push, realtime), store };
+  }
+
+  it('valid code returns the auth payload (hashed at rest, 2-minute expiry)', async () => {
+    const { svc, store } = googleSvc();
+    const before = Date.now();
+    const code = await svc.createGoogleExchangeCode('u1');
+    expect(code).toBeTruthy();
+    expect(store.codes).toHaveLength(1);
+    expect(store.codes[0].purpose).toBe('GOOGLE_EXCHANGE');
+    expect(store.codes[0].codeHash).toBe(sha256(code));
+    expect(store.codes[0].codeHash).not.toBe(code);
+    expect(store.codes[0].expiresAt.getTime()).toBeGreaterThan(before);
+    expect(store.codes[0].expiresAt.getTime()).toBeLessThanOrEqual(before + 2 * 60 * 1000 + 1000);
+    const out = await svc.exchangeGoogleCode(code);
+    expect(out.body.accessToken).toBe('access-token');
+    expect(out.body.user).toMatchObject({ id: 'u1', email: 'g@test.dev', emailVerified: true });
+    expect(out.refreshToken).toBeTruthy();
+  });
+
+  it('same code cannot be exchanged twice (single-use)', async () => {
+    const { svc } = googleSvc();
+    const code = await svc.createGoogleExchangeCode('u1');
+    await svc.exchangeGoogleCode(code);
+    await expect(svc.exchangeGoogleCode(code)).rejects.toBeInstanceOf(UnauthorizedException);
+  });
+
+  it('expired code is rejected', async () => {
+    const { svc, store } = googleSvc();
+    const code = await svc.createGoogleExchangeCode('u1');
+    store.codes[0].expiresAt = new Date(Date.now() - 1000);
+    await expect(svc.exchangeGoogleCode(code)).rejects.toBeInstanceOf(UnauthorizedException);
+  });
+
+  it('unknown code is rejected, and a newer code invalidates the prior one', async () => {
+    const { svc } = googleSvc();
+    await expect(svc.exchangeGoogleCode('not-a-real-code')).rejects.toBeInstanceOf(UnauthorizedException);
+    const first = await svc.createGoogleExchangeCode('u1');
+    const second = await svc.createGoogleExchangeCode('u1');
+    await expect(svc.exchangeGoogleCode(first)).rejects.toBeInstanceOf(UnauthorizedException);
+    await expect(svc.exchangeGoogleCode(second)).resolves.toMatchObject({
+      body: { accessToken: 'access-token' },
+    });
+  });
+});
+
 describe('razorpay signature verification', () => {
   it('accepts valid HMAC and rejects tampered', () => {
     const sig = createHmac('sha256', 'secret').update('order_1|pay_1').digest('hex');
@@ -285,5 +389,60 @@ describe('JWT secret policy (AUTH-20)', () => {
     expect(secretProblem('JWT_ACCESS_SECRET', 'short')).toMatch(/too weak/);
     expect(secretProblem('JWT_ACCESS_SECRET', 'dev-access-secret-change-me-0123456789')).toMatch(/too weak/);
     expect(secretProblem('JWT_ACCESS_SECRET', 'a'.repeat(40))).toBeNull();
+  });
+});
+
+
+describe('members Owner/Admin protection (PR1)', () => {
+  const adminActor: any = { id: 'admin1', email: 'a@test.dev', name: 'Admin', isSuperAdmin: false };
+  const ownerActor: any = { id: 'owner1', email: 'o@test.dev', name: 'Owner', isSuperAdmin: false };
+  function membersSvc(targetRole: string) {
+    const target = {
+      id: 'm-target', userId: 'target1', instituteId: 'inst1', role: targetRole, status: 'ACTIVE',
+      createdAt: new Date(), user: { id: 'target1', name: 'Target', email: 't@test.dev', phone: null, avatarUrl: null },
+    };
+    const prisma: any = {
+      membership: {
+        findFirst: vi.fn().mockResolvedValue(target),
+        findUnique: vi.fn().mockResolvedValue(null),
+        count: vi.fn().mockResolvedValue(2),
+        update: vi.fn().mockImplementation(({ data }: any) => Promise.resolve({ ...target, ...data })),
+        create: vi.fn().mockResolvedValue(target),
+      },
+      user: { findUnique: vi.fn().mockResolvedValue(null), create: vi.fn() },
+      institute: { findUnique: vi.fn().mockResolvedValue({ id: 'inst1', name: 'Inst' }) },
+    };
+    return new MembersService(prisma, mail as any, realtime as any, audit as any, notifications as any);
+  }
+
+  it('Admin cannot demote, deactivate or remove an Owner', async () => {
+    const svc = membersSvc('OWNER');
+    await expect(svc.update(tenant(Role.ADMIN), adminActor, 'm-target', { role: Role.ADMIN }))
+      .rejects.toBeInstanceOf(ForbiddenException);
+    await expect(svc.update(tenant(Role.ADMIN), adminActor, 'm-target', { status: 'INACTIVE' as any }))
+      .rejects.toBeInstanceOf(ForbiddenException);
+    await expect(svc.remove(tenant(Role.ADMIN), adminActor, 'm-target'))
+      .rejects.toBeInstanceOf(ForbiddenException);
+  });
+
+  it('Admin cannot manage a peer Admin or invite/promote Admin, Owner or Super Admin', async () => {
+    const svc = membersSvc('ADMIN');
+    await expect(svc.update(tenant(Role.ADMIN), adminActor, 'm-target', { role: Role.TEACHER }))
+      .rejects.toBeInstanceOf(ForbiddenException);
+    await expect(svc.invite(tenant(Role.ADMIN), adminActor,
+      { name: 'New Admin', email: 'na@test.dev', role: Role.ADMIN } as any))
+      .rejects.toBeInstanceOf(ForbiddenException);
+    await expect(svc.invite(tenant(Role.ADMIN), adminActor,
+      { name: 'New Owner', email: 'no@test.dev', role: Role.OWNER } as any))
+      .rejects.toBeInstanceOf(ForbiddenException);
+    await expect(svc.invite(tenant(Role.OWNER), ownerActor,
+      { name: 'New Super', email: 'ns@test.dev', role: Role.SUPER_ADMIN } as any))
+      .rejects.toThrow(/Invalid role/);
+  });
+
+  it('Owner can demote an Admin (but last Owner stays protected)', async () => {
+    const svc = membersSvc('ADMIN');
+    await expect(svc.update(tenant(Role.OWNER), ownerActor, 'm-target', { role: Role.TEACHER }))
+      .resolves.toMatchObject({ role: 'TEACHER' });
   });
 });

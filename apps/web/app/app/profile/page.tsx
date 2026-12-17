@@ -16,6 +16,7 @@ import { Switch } from "@/components/ui/switch";
 import { api, ApiError, asList } from "@/lib/api";
 import { useAuth, useActiveMembership } from "@/lib/store";
 import { initials, titleCase } from "@/lib/utils";
+import type { AuthResponse } from "@/lib/types";
 
 export default function ProfilePage() {
   const router = useRouter();
@@ -146,7 +147,7 @@ export default function ProfilePage() {
 
 function ChangePasswordCard() {
   const user = useAuth((s) => s.user);
-  const setUser = useAuth((s) => s.setUser);
+  const setAuth = useAuth((s) => s.setAuth);
   const params = useSearchParams();
   const [cleared, setCleared] = React.useState(false);
   const force = !cleared && (params.get("forcePassword") === "1" || Boolean(user?.mustChangePassword));
@@ -168,11 +169,13 @@ function ChangePasswordCard() {
     if (Object.keys(errs).length) return;
     setBusy(true);
     try {
-      await api("/auth/change-password", {
+      const data = await api<AuthResponse>("/auth/change-password", {
         method: "POST", tenant: false,
         body: { currentPassword: current, newPassword: next },
       });
-      if (user) setUser({ ...user, mustChangePassword: false });
+      // Password change revokes the old access token; adopt the fresh one
+      // immediately instead of relying on a 401 + refresh round-trip.
+      await setAuth(data.accessToken ?? null, data.user, data.memberships ?? []);
       setCurrent(""); setNext(""); setConfirm(""); setCleared(true);
       window.history.replaceState(null, "", "/app/profile");
       toast.success("Password changed. Use the new password next time you log in.");

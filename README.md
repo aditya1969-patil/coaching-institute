@@ -81,20 +81,19 @@ Ctrl+C stops both process trees cleanly. `npm run start:api` /
 `npm run dev` instead.
 - Public demo institute page: http://localhost:3000/i/apex-academy
 
-### Demo accounts (seeded, Apex Academy)
+### Demo accounts (seeded, Apex Academy) — manual login only
 
-| Role | Email | Password |
-|---|---|---|
-| Super Admin (platform) | super@platform.dev | Super@12345 |
-| Institute Owner | owner@apex.dev | Owner@12345 |
-| Admin | admin@apex.dev | Admin@12345 |
-| Assistant / Receptionist | reception@apex.dev | Reception@12345 |
-| Teacher | teacher@apex.dev | Teacher@12345 |
-| Student | student@apex.dev | Student@12345 |
-| Parent | parent@apex.dev | Parent@12345 |
+The seed creates demo users (Owner, Admin, Receptionist, Teacher, Student,
+Parent, Super Admin) for local development and client demos. The login page
+intentionally has **no demo-accounts section or one-click buttons**, and no
+demo passwords are published in the web app or this README: sign in manually
+with the demo email/password held by the operator.
 
-The login page also has one-click demo login buttons (tap a role, you are in). Change/remove these
-accounts before real production use.
+The old seeded passwords were previously public, so **change every demo
+password in any deployed database** and keep the new credentials private —
+removing the buttons only hides the accounts, it does not secure them. The
+seed refuses to run in production, so re-seeding cannot recreate the demo
+accounts with known passwords or wipe the demo institute.
 
 ### Windows note: native packages (why optionalDependencies exist)
 
@@ -149,18 +148,17 @@ frozen. Dashboard data is SSR-seeded in parallel, charts (Recharts) load as a
 lazy chunk after the stat cards paint, and TanStack Query uses a 60s
 staleTime with realtime invalidation instead of refetch storms.
 
-**Session cookie bridge:** after login/refresh the browser posts the
-API-issued access token to the same-origin `/api/session` route handler,
-which verifies it against the API and stores it in an httpOnly cookie on the
-web origin (`apex_access`, 1 h, matching the JWT lifetime; `apex_institute`
-remembers the active tenant). SSR reads that cookie and forwards the token to
-the API. The 30-day refresh token stays an httpOnly cookie on the API origin;
-when the 1 h cookie lapses, the login page silently refreshes and re-syncs.
-This works locally (localhost:3000 + localhost:4000) and cross-domain in
-production (Vercel + Render), where the API cookie alone would be invisible
-to the web server. Optional env: `API_INTERNAL_URL` if the web server should
-reach the API at a different address than the browser-facing
-`NEXT_PUBLIC_API_URL`.
+**Session cookie bridge / auth BFF:** login, OTP verify, refresh, logout and
+change-password go through the same-origin `/api/auth/*` route handler, which
+proxies to the API server-to-server and stores the rotated refresh token in a
+first-party httpOnly cookie on the web origin (`apex_refresh`, 30 days), plus
+the 1 h SSR access cookie (`apex_access`; `apex_institute` remembers the
+active tenant). This matters cross-domain (Vercel + Render): browsers may
+drop the API's cross-site refresh cookie, which used to log users out on
+reload. When the 1 h access cookie lapses, `/app/*` silently restores via the
+refresh cookie before deciding to redirect to `/login`. Optional env:
+`API_INTERNAL_URL` if the web server should reach the API at a different
+address than the browser-facing `NEXT_PUBLIC_API_URL`.
 
 ## Optional integrations (all free, app works without them)
 

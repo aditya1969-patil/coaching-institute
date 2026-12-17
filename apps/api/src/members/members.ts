@@ -75,9 +75,15 @@ export class MembersService {
 
   async invite(tenant: TenantContext, actor: RequestUser, dto: InviteDto) {
     if (dto.role === Role.SUPER_ADMIN) throw new BadRequestException('Invalid role');
-    // RBAC-18/FORM-10: only an OWNER may create another OWNER.
-    if (dto.role === Role.OWNER && tenant.role !== Role.OWNER && !actor.isSuperAdmin) {
-      throw new ForbiddenException('Only an owner can invite another owner');
+    // Only an OWNER (or platform Super Admin) may create OWNER/ADMIN
+    // memberships. Otherwise an Admin could mint peer admins and Owner/Admin
+    // would be functionally identical.
+    if (
+      (dto.role === Role.OWNER || dto.role === Role.ADMIN) &&
+      tenant.role !== Role.OWNER &&
+      !actor.isSuperAdmin
+    ) {
+      throw new ForbiddenException('Only an owner can invite an owner or admin');
     }
     if (dto.role === Role.STUDENT) await assertPlanCap(this.prisma, tenant);
     const email = dto.email.toLowerCase().trim();
@@ -99,9 +105,13 @@ export class MembersService {
     });
     if (existing?.status === 'ACTIVE') throw new BadRequestException('This person is already a member');
     // Reactivating an INACTIVE membership must not let an ADMIN quietly
-    // demote/replace an OWNER (RBAC-20 bypass via invite).
-    if (existing?.role === 'OWNER' && tenant.role !== Role.OWNER && !actor.isSuperAdmin) {
-      throw new ForbiddenException('Only an owner can manage owner memberships');
+    // demote/replace an OWNER or peer ADMIN (RBAC-20 bypass via invite).
+    if (
+      (existing?.role === 'OWNER' || existing?.role === 'ADMIN') &&
+      tenant.role !== Role.OWNER &&
+      !actor.isSuperAdmin
+    ) {
+      throw new ForbiddenException('Only an owner can manage owner or admin memberships');
     }
     const membership = existing
       ? await this.prisma.membership.update({
@@ -138,17 +148,25 @@ export class MembersService {
     const m = await this.getOwn(tenant, id);
     if (dto.role === Role.SUPER_ADMIN) throw new BadRequestException('Invalid role');
     const isOwnerActor = tenant.role === Role.OWNER || actor.isSuperAdmin;
-    // RBAC-19/20: only an OWNER may promote anyone to OWNER, and only an
-    // OWNER may demote/deactivate/modify an OWNER membership.
-    if (dto.role === Role.OWNER && m.role !== 'OWNER' && !isOwnerActor) {
-      throw new ForbiddenException('Only an owner can promote a member to owner');
+    // RBAC-19/20: only an OWNER may promote anyone to OWNER/ADMIN, and only
+    // an OWNER may demote/deactivate/modify an OWNER or ADMIN membership.
+    // (Admins still manage Receptionist/Teacher/Student/Parent members.)
+    if (
+      (dto.role === Role.OWNER || dto.role === Role.ADMIN) &&
+      m.role !== dto.role &&
+      !isOwnerActor
+    ) {
+      throw new ForbiddenException('Only an owner can promote a member to owner or admin');
     }
-    if (m.role === 'OWNER' && !isOwnerActor) {
-      throw new ForbiddenException('Only an owner can manage owner memberships');
+    if ((m.role === 'OWNER' || m.role === 'ADMIN') && !isOwnerActor) {
+      throw new ForbiddenException('Only an owner can manage owner or admin memberships');
     }
     // Nobody changes their own role (self-promotion / self-demotion lockout).
     if (m.userId === actor.id && dto.role && dto.role !== (m.role as Role)) {
       throw new ForbiddenException('You cannot change your own role');
+    }
+    if (m.userId === actor.id && dto.status === MembershipStatus.INACTIVE) {
+      throw new ForbiddenException('You cannot deactivate yourself');
     }
     const demotingOwner = m.role === 'OWNER' && ((dto.role && dto.role !== Role.OWNER) || dto.status === MembershipStatus.INACTIVE);
     if (demotingOwner) {

@@ -32,6 +32,9 @@ export class ChangePasswordDto {
   @IsString() @MinLength(1) @MaxLength(128) currentPassword!: string;
   @IsString() @MinLength(8) @MaxLength(128) newPassword!: string;
 }
+export class GoogleExchangeDto {
+  @Trim() @IsString() @MinLength(1) @MaxLength(256) code!: string;
+}
 export class UpdateMeDto {
   @IsOptional() @TrimCollapse() @IsString() @MinLength(2) @MaxLength(100) @Matches(NAME_REGEX, { message: 'name contains invalid characters' }) name?: string;
   // Empty string clears the field; otherwise it must be a real phone number.
@@ -155,6 +158,15 @@ export class AuthController {
   }
 
   @Public()
+  @Throttle({ default: { limit: 10, ttl: 60_000 } })
+  @Post('google/exchange')
+  async googleExchange(@Body() dto: GoogleExchangeDto, @Res({ passthrough: true }) res: Response) {
+    const { body, refreshToken } = await this.auth.exchangeGoogleCode(dto.code);
+    setRefreshCookie(res, refreshToken);
+    return body;
+  }
+
+  @Public()
   @UseGuards(GoogleGuard)
   @Get('google')
   google() { return { message: 'Redirecting to Google' }; }
@@ -164,13 +176,18 @@ export class AuthController {
   @Get('google/callback')
   async googleCallback(@Req() req: Request, @Res() res: Response) {
     const profile = (req as any).user;
-    const { refreshToken } = await this.auth.googleLogin(profile);
-    // AUTH-21: no token in the URL (history/logs/referrer leak). The
-    // httpOnly refresh cookie is set here; the web callback page then calls
-    // POST /api/v1/auth/refresh (credentials: include) to obtain
-    // { accessToken, user, memberships }.
+    const { body, refreshToken } = await this.auth.googleLogin(profile);
+    // AUTH-21: no token in the URL (history/logs/referrer leak). The code
+    // below is NOT a token: it is a one-time exchange code (OAuth
+    // authorization-code pattern) — hashed at rest, single-use, 2-minute
+    // expiry — which the web callback page exchanges same-origin via its
+    // BFF for { accessToken, user, memberships } plus a first-party refresh
+    // cookie. The API-origin refresh cookie is still set as a legacy
+    // fallback, but browsers may block it cross-site (Render vs Vercel),
+    // which is exactly why the exchange code exists.
     setRefreshCookie(res, refreshToken);
+    const code = await this.auth.createGoogleExchangeCode(body.user.id);
     const client = (process.env.CLIENT_URL || 'http://localhost:3000').replace(/\/+$/, '');
-    res.redirect(`${client}/auth/callback`);
+    res.redirect(`${client}/auth/callback?code=${encodeURIComponent(code)}`);
   }
 }

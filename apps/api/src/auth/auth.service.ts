@@ -8,7 +8,7 @@ import {
 } from '@nestjs/common';
 import { JwtService } from '@nestjs/jwt';
 import * as bcrypt from 'bcryptjs';
-import { randomInt, randomUUID } from 'node:crypto';
+import { randomBytes, randomInt, randomUUID } from 'node:crypto';
 import { PrismaService } from '../prisma/prisma.service';
 import { MailService } from '../core/mail.service';
 import { PushService } from '../core/push.service';
@@ -406,6 +406,55 @@ export class AuthService {
         });
       }
     }
+    return this.authPayload(user);
+  }
+
+  /**
+   * One-time code that lets the web app finish Google sign-in same-origin.
+   * The API refresh cookie is cross-site (Render vs Vercel) and browsers may
+   * block it, which left Google users with an account but no session. Only
+   * the sha256 hash is stored; the code expires in 2 minutes and any prior
+   * unused code for the user is invalidated.
+   */
+  async createGoogleExchangeCode(userId: string): Promise<string> {
+    const code = randomBytes(32).toString('base64url');
+    await this.prisma.otpCode.updateMany({
+      where: { userId, purpose: 'GOOGLE_EXCHANGE', usedAt: null },
+      data: { usedAt: new Date() },
+    });
+    await this.prisma.otpCode.create({
+      data: {
+        userId,
+        codeHash: sha256(code),
+        purpose: 'GOOGLE_EXCHANGE',
+        expiresAt: new Date(Date.now() + 2 * 60 * 1000),
+      },
+    });
+    return code;
+  }
+
+  /** Exchange a one-time Google sign-in code for a full session payload. */
+  async exchangeGoogleCode(code: string) {
+    const invalid = () =>
+      new UnauthorizedException('Invalid or expired Google sign-in code. Please try again.');
+    const record = await this.prisma.otpCode.findFirst({
+      where: {
+        codeHash: sha256(code),
+        purpose: 'GOOGLE_EXCHANGE',
+        usedAt: null,
+        expiresAt: { gt: new Date() },
+      },
+    });
+    if (!record) throw invalid();
+    // Atomic single-use: only the request that flips usedAt from null wins,
+    // so the same code can never be exchanged twice, even concurrently.
+    const claimed = await this.prisma.otpCode.updateMany({
+      where: { id: record.id, usedAt: null },
+      data: { usedAt: new Date() },
+    });
+    if (claimed.count !== 1) throw invalid();
+    const user = await this.prisma.user.findUnique({ where: { id: record.userId } });
+    if (!user) throw invalid();
     return this.authPayload(user);
   }
 

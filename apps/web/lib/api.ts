@@ -1,6 +1,6 @@
 "use client";
 import { useAuth } from "./store";
-import { withMustChangePassword, type MeResponse } from "./types";
+import { withMustChangePassword, type AuthResponse, type MeResponse } from "./types";
 
 export const API_URL = process.env.NEXT_PUBLIC_API_URL ?? "http://localhost:4000/api/v1";
 export const SOCKET_URL = process.env.NEXT_PUBLIC_SOCKET_URL ?? "http://localhost:4000";
@@ -12,19 +12,59 @@ export class ApiError extends Error {
 
 interface Options { method?: string; body?: unknown; tenant?: boolean; formData?: FormData; raw?: boolean }
 
+// Session-establishing calls go through the same-origin BFF
+// (app/api/auth/[action]) so the refresh token lives in a first-party
+// httpOnly cookie on the web origin. The API's own cross-site cookie is
+// unreliable when web/API are on different domains (Vercel + Render):
+// browsers may drop it, which logged users out on every reload.
+const SESSION_PATHS = new Set([
+  "/auth/login",
+  "/auth/verify-otp",
+  "/auth/logout",
+  "/auth/change-password",
+  "/auth/google-exchange",
+]);
+
 let refreshing: Promise<boolean> | null = null;
-/** Rotate the access token via the httpOnly refresh cookie (shared promise:
- *  parallel queries after a reload trigger exactly ONE refresh, no waterfall). */
+
+async function postRefresh(url: string): Promise<boolean> {
+  const res = await fetch(url, { method: "POST", credentials: "include" });
+  if (!res.ok) return false;
+  const data = (await res.json().catch(() => ({}))) as { accessToken?: string };
+  if (data.accessToken) await useAuth.getState().setToken(data.accessToken);
+  return true;
+}
+
+/**
+ * Rotate the access token via the first-party httpOnly refresh cookie.
+ * Shared promise + Web Lock: parallel queries and parallel tabs trigger
+ * exactly ONE rotation (presenting a rotated token twice revokes the
+ * whole refresh family server-side).
+ */
 export async function refreshAccessToken(): Promise<boolean> {
   if (!refreshing) {
     refreshing = (async () => {
+      const run = async () => {
+        try {
+          if (await postRefresh("/api/auth/refresh")) return true;
+        } catch { /* fall through to the legacy cross-site cookie */ }
+        // Legacy/Google sessions only have the API-origin cookie. This keeps
+        // them working where third-party cookies are allowed; new password
+        // logins always establish the first-party cookie via the BFF.
+        try {
+          return await postRefresh(`${API_URL}/auth/refresh`);
+        } catch {
+          return false;
+        }
+      };
       try {
-        const res = await fetch(`${API_URL}/auth/refresh`, { method: "POST", credentials: "include" });
-        if (!res.ok) return false;
-        const data = (await res.json().catch(() => ({}))) as { accessToken?: string };
-        if (data.accessToken) await useAuth.getState().setToken(data.accessToken);
-        return true; // cookie-only sessions still count as refreshed
-      } catch { return false; } finally { setTimeout(() => { refreshing = null; }, 0); }
+        if (typeof navigator !== "undefined" && "locks" in navigator) {
+          return await navigator.locks.request("apex-auth-refresh", run);
+        }
+        return await run();
+      } finally {
+        setTimeout(() => { refreshing = null; }, 0);
+      }
     })();
   }
   return refreshing;
@@ -43,7 +83,7 @@ export async function api<T = unknown>(path: string, opts: Options = {}, retried
   if (opts.body !== undefined && !opts.formData) headers["Content-Type"] = "application/json";
   let res: Response;
   try {
-    res = await fetch(`${API_URL}${path}`, {
+    res = await fetch(SESSION_PATHS.has(path) ? `/api${path}` : `${API_URL}${path}`, {
       method: opts.method ?? (opts.body !== undefined || opts.formData ? "POST" : "GET"),
       headers,
       credentials: "include",
@@ -58,7 +98,7 @@ export async function api<T = unknown>(path: string, opts: Options = {}, retried
     if (typeof window !== "undefined" && !window.location.pathname.startsWith("/login")) {
       // Hard redirect: this runs outside React (fetch layer) after refresh failure.
       // eslint-disable-next-line @next/next/no-location-assign-relative-destination
-      window.location.href = "/login";
+      window.location.href = `/login?next=${encodeURIComponent(window.location.pathname + window.location.search)}`;
     }
   }
   if (!res.ok) {
@@ -100,18 +140,58 @@ export const qs = (params: Record<string, string | number | undefined | null>) =
 /**
  * Establish/restore the session from httpOnly cookies: POST /auth/refresh
  * (rotates + returns a fresh access token for memory/SSR-cookie sync), then
- * GET /auth/me. Used by the Google callback (which no longer carries
- * ?token=), the login page silent-restore, and Providers after a reload.
- * Returns null when there is no live session.
+ * GET /auth/me. Used by the login page silent-restore, Providers after a
+ * reload, and as the Google callback fallback when no exchange code is
+ * present. Returns null when there is no live session.
  */
+let restoring: Promise<MeResponse | null> | null = null;
 export async function restoreSession(): Promise<MeResponse | null> {
+  // Providers, the login page and the /app gate can all ask at once after a
+  // reload; they must share one restore, not race token rotation.
+  if (!restoring) {
+    restoring = (async () => {
+      try {
+        if (!useAuth.getState().accessToken) {
+          const refreshed = await refreshAccessToken();
+          if (!refreshed && !useAuth.getState().accessToken) return null;
+        }
+        const me = withMustChangePassword(await api<MeResponse>("/auth/me", { tenant: false }));
+        if (!me?.user) return null;
+        await useAuth.getState().setAuth(useAuth.getState().accessToken, me.user, me.memberships ?? []);
+        return me;
+      } catch { return null; } finally {
+        setTimeout(() => { restoring = null; }, 0);
+      }
+    })();
+  }
+  return restoring;
+}
+
+/**
+ * Finish Google sign-in: exchange the one-time code from the OAuth callback
+ * redirect for a session, same-origin via the BFF (which stores the refresh
+ * token in a first-party httpOnly cookie). The API's own cross-site cookie
+ * cannot be relied on here — browsers may block it (Vercel vs Render), which
+ * previously left Google users with an account but no session. Returns the
+ * same shape as restoreSession, or null if the code is invalid/expired/used.
+ */
+export async function exchangeGoogleCode(code: string): Promise<MeResponse | null> {
   try {
-    if (!useAuth.getState().accessToken) await refreshAccessToken();
-    const me = withMustChangePassword(await api<MeResponse>("/auth/me", { tenant: false }));
-    if (!me?.user) return null;
-    await useAuth.getState().setAuth(useAuth.getState().accessToken, me.user, me.memberships ?? []);
-    return me;
-  } catch { return null; }
+    const raw = await api<AuthResponse>("/auth/google-exchange", {
+      body: { code },
+      tenant: false,
+    });
+    const data = withMustChangePassword(raw);
+    if (!data?.user) return null;
+    await useAuth.getState().setAuth(data.accessToken ?? null, data.user, data.memberships ?? []);
+    return {
+      user: data.user,
+      memberships: data.memberships ?? [],
+      mustChangePassword: data.mustChangePassword,
+    };
+  } catch {
+    return null;
+  }
 }
 
 /** Where to send a user right after login / session restore. */
