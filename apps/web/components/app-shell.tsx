@@ -21,7 +21,7 @@ import { Input } from "@/components/ui/input";
 import { Sheet, SheetContent, SheetTitle } from "@/components/ui/sheet";
 import { AuthenticatedAvatarImage, Logo, ThemeToggle } from "@/components/common";
 import { api, asList } from "@/lib/api";
-import { useAuth, useActiveMembership } from "@/lib/store";
+import { freeOwnedMembership, useAuth, useActiveMembership } from "@/lib/store";
 import { cn, fmtDateTime, initials, titleCase } from "@/lib/utils";
 import type { Membership, Role, User } from "@/lib/types";
 
@@ -246,7 +246,13 @@ function SidebarContent({ onNavigate, initialUser, initialMemberships, initialIn
               </DropdownMenuItem>
             ))}
             <DropdownMenuSeparator />
-            <DropdownMenuItem asChild><Link href="/onboarding"><Building2 /> Create new institute</Link></DropdownMenuItem>
+            {freeOwnedMembership(memberships, user?.isSuperAdmin) ? (
+              <DropdownMenuItem asChild>
+                <Link href="/app/billing" onClick={onNavigate}><Crown /> Upgrade to Pro to add another institute</Link>
+              </DropdownMenuItem>
+            ) : (
+              <DropdownMenuItem asChild><Link href="/onboarding"><Building2 /> Create new institute</Link></DropdownMenuItem>
+            )}
           </DropdownMenuContent>
         </DropdownMenu>
         {membership?.institute?.plan?.toUpperCase() === "FREE" && (role === "OWNER" || role === "ADMIN") ? (

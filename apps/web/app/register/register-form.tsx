@@ -6,7 +6,8 @@ import { useForm } from "react-hook-form";
 import { zodResolver } from "@hookform/resolvers/zod";
 import { z } from "zod";
 import { toast } from "sonner";
-import { AuthShell } from "@/components/auth-shell";
+import { AuthSessionChecking, AuthShell } from "@/components/auth-shell";
+import { useRedirectIfSignedIn } from "@/components/use-redirect-if-signed-in";
 import { Field } from "@/components/common";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -22,6 +23,9 @@ type Values = z.infer<typeof schema>;
 
 export function RegisterForm() {
   const router = useRouter();
+  // Already signed in? Restore and go to the workspace instead of showing
+  // a register form (and Google button) to a logged-in user.
+  const checkingSession = useRedirectIfSignedIn();
   const [busy, setBusy] = React.useState(false);
   const form = useForm<Values>({ resolver: zodResolver(schema), defaultValues: { name: "", email: "", password: "" } });
 
@@ -35,6 +39,8 @@ export function RegisterForm() {
       toast.error(e instanceof ApiError ? e.message : "Registration failed. Please try again.");
     } finally { setBusy(false); }
   }
+
+  if (checkingSession) return <AuthSessionChecking title="Create your account" />;
 
   return (
     <AuthShell

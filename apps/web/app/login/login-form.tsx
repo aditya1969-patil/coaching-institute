@@ -6,12 +6,13 @@ import { useForm } from "react-hook-form";
 import { zodResolver } from "@hookform/resolvers/zod";
 import { z } from "zod";
 import { toast } from "sonner";
-import { AuthShell } from "@/components/auth-shell";
+import { AuthSessionChecking, AuthShell } from "@/components/auth-shell";
+import { useRedirectIfSignedIn } from "@/components/use-redirect-if-signed-in";
 import { Field } from "@/components/common";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Separator } from "@/components/ui/separator";
-import { api, API_URL, ApiError, postLoginPath, restoreSession } from "@/lib/api";
+import { api, API_URL, ApiError, postLoginPath } from "@/lib/api";
 import { useAuth } from "@/lib/store";
 import { withMustChangePassword, type AuthResponse } from "@/lib/types";
 
@@ -36,19 +37,10 @@ export function LoginForm() {
   }, []);
 
   // If a session already exists (SSR cookie lapsed but the 30-day refresh
-  // cookie is valid), silently restore it and go straight to the workspace.
-  React.useEffect(() => {
-    let cancelled = false;
-    void (async () => {
-      const me = await restoreSession();
-      if (!cancelled && me) {
-        router.replace(postLoginPath(me, params.get("next")));
-        router.refresh();
-      }
-    })();
-    return () => { cancelled = true; };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
+  // cookie is valid), restore it and go straight to the workspace. While
+  // that check runs for a returning user, show a neutral checking state —
+  // the form and Google button must not be clickable mid-restore.
+  const checkingSession = useRedirectIfSignedIn(params.get("next"));
   const form = useForm<Values>({ resolver: zodResolver(schema), defaultValues: { email: "", password: "" } });
 
   async function onSubmit(values: Values) {
@@ -65,6 +57,8 @@ export function LoginForm() {
       toast.error(e instanceof ApiError ? e.message : "Login failed. Please try again.");
     } finally { setBusy(false); }
   }
+
+  if (checkingSession) return <AuthSessionChecking title="Welcome back" />;
 
   return (
     <AuthShell

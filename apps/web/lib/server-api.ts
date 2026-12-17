@@ -77,7 +77,11 @@ export const getServerSession = cache(async (): Promise<ServerSession | null> =>
   const jar = await cookies();
   const token = jar.get(SESSION_COOKIE)?.value;
   if (!token) return null;
-  const me = await serverFetch<{ user: User; memberships: Membership[] }>("/auth/me", { token });
+  // 15s, matching /api/session token verification: the API runs on a
+  // free-tier host whose cold start can exceed the 4s default, and a
+  // spurious timeout here drops SSR into the client SessionGate (extra
+  // restore round-trip, loading flash) for a perfectly valid session.
+  const me = await serverFetch<{ user: User; memberships: Membership[] }>("/auth/me", { token, timeoutMs: 15000 });
   if (!me?.user) return null;
   const memberships = me.memberships ?? [];
   const preferred = jar.get(INSTITUTE_COOKIE)?.value;

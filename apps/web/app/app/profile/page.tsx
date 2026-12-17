@@ -4,7 +4,7 @@ import Link from "next/link";
 import { useRouter, useSearchParams } from "next/navigation";
 import { useQueryClient } from "@tanstack/react-query";
 import { toast } from "sonner";
-import { BellRing, Building2, Moon, Smartphone, Sun, Upload } from "lucide-react";
+import { BellRing, Building2, Crown, Moon, Smartphone, Sun, Upload } from "lucide-react";
 import { AuthenticatedAvatarImage, Field, PageHeader, SelectField } from "@/components/common";
 import { PushSubscribeButton } from "@/components/push";
 import { Avatar, AvatarFallback } from "@/components/ui/avatar";
@@ -14,7 +14,7 @@ import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
 import { Switch } from "@/components/ui/switch";
 import { api, ApiError, asList } from "@/lib/api";
-import { useAuth, useActiveMembership } from "@/lib/store";
+import { freeOwnedMembership, useAuth, useActiveMembership } from "@/lib/store";
 import { initials, titleCase } from "@/lib/utils";
 import type { AuthResponse } from "@/lib/types";
 
@@ -104,7 +104,16 @@ export default function ProfilePage() {
               <SelectField value={active?.instituteId ?? ""} placeholder="Select institute"
                 onChange={async (v) => { await setActiveInstitute(v); qc.invalidateQueries(); router.refresh(); toast.success("Institute switched"); }}
                 options={memberships.map((m) => ({ value: m.instituteId, label: `${m.institute.name} · ${titleCase(m.role)}` }))} />
-              <Button variant="outline" className="w-full" asChild><Link href="/onboarding">Create another institute</Link></Button>
+              {freeOwnedMembership(memberships, user?.isSuperAdmin) ? (
+                <>
+                  <Button variant="outline" className="w-full" asChild>
+                    <Link href="/app/billing"><Crown /> Upgrade to Pro to add another institute</Link>
+                  </Button>
+                  <p className="text-xs text-muted-foreground">The free plan includes one institute. Upgrade it to Pro before creating another.</p>
+                </>
+              ) : (
+                <Button variant="outline" className="w-full" asChild><Link href="/onboarding">Create another institute</Link></Button>
+              )}
             </CardContent>
           </Card>
 
