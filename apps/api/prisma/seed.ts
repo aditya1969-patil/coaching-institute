@@ -16,6 +16,13 @@ async function upsertUser(name: string, email: string, password: string, extra: 
 }
 
 async function main() {
+  // The seed creates known-password demo accounts (including a Super Admin)
+  // and deletes/recreates the demo institute. Never run it against
+  // production: existing demo accounts stay in the DB for manual access,
+  // and re-seeding must not recreate them with known passwords or wipe data.
+  if (process.env.NODE_ENV === 'production') {
+    throw new Error('Refusing to seed demo accounts/data in production.');
+  }
   console.log('Seeding Apex Academy demo data...');
   const superAdmin = await upsertUser('Platform Super Admin', 'super@platform.dev', 'Super@12345', { isSuperAdmin: true });
   const owner = await upsertUser('Apex Owner', 'owner@apex.dev', 'Owner@12345', { phone: '9876543210' });

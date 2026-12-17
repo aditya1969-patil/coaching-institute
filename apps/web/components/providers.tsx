@@ -82,9 +82,27 @@ function SessionRestore() {
 
 function ThemeSync() {
   const theme = useAuth((s) => s.theme);
+  const hydrated = useAuth((s) => s.hydrated);
+  // Don't apply the pre-hydration default ("light") over the saved theme:
+  // that flash/overwrite is why the theme appeared not to persist.
   React.useEffect(() => {
+    if (!hydrated) return;
     document.documentElement.classList.toggle("dark", theme === "dark");
-  }, [theme]);
+  }, [theme, hydrated]);
+  // Keep theme in sync across tabs (zustand persist does not do this).
+  React.useEffect(() => {
+    const onStorage = (e: StorageEvent) => {
+      if (e.key !== "coaching-auth" || !e.newValue) return;
+      try {
+        const next = JSON.parse(e.newValue)?.state?.theme;
+        if ((next === "dark" || next === "light") && next !== useAuth.getState().theme) {
+          useAuth.getState().setTheme(next);
+        }
+      } catch { /* ignore malformed storage */ }
+    };
+    window.addEventListener("storage", onStorage);
+    return () => window.removeEventListener("storage", onStorage);
+  }, []);
   return null;
 }
 

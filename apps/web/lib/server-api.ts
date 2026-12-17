@@ -14,6 +14,7 @@ import type { Membership, User } from "./types";
  * - Interactive screens stay client components (CSR) on top of that seed.
  */
 export const SESSION_COOKIE = "apex_access";
+export const REFRESH_COOKIE = "apex_refresh";
 export const INSTITUTE_COOKIE = "apex_institute";
 
 /** API base for server-side fetches (may differ from the browser-facing URL). */

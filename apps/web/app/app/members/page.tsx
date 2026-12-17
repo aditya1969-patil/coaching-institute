@@ -15,7 +15,7 @@ import { Switch } from "@/components/ui/switch";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { api } from "@/lib/api";
 import { useApiMutation, useList } from "@/lib/hooks";
-import { useAuth } from "@/lib/store";
+import { useActiveMembership, useAuth } from "@/lib/store";
 import { initials, titleCase } from "@/lib/utils";
 import type { Role } from "@/lib/types";
 
@@ -30,6 +30,13 @@ const mEmail = (m: Member) => m.user?.email ?? m.email ?? "";
 
 export default function MembersPage() {
   const me = useAuth((s) => s.user);
+  const myRole = useActiveMembership()?.role ?? null;
+  // Mirror the API rule: only an Owner (or platform Super Admin) may manage
+  // Owner/Admin memberships or grant those roles. Admins manage the rest.
+  const canManagePrivileged = myRole === "OWNER" || Boolean(me?.isSuperAdmin);
+  const grantableRoles = canManagePrivileged
+    ? ROLES
+    : ROLES.filter((r) => r !== "OWNER" && r !== "ADMIN");
   const [search, setSearch] = React.useState("");
   const [roleFilter, setRoleFilter] = React.useState("ALL");
   const [inviteOpen, setInviteOpen] = React.useState(false);
@@ -83,6 +90,8 @@ export default function MembersPage() {
             {rows.map((m) => {
               const isMe = m.user?.id === me?.id || m.userId === me?.id;
               const active = (m.status ?? "ACTIVE").toUpperCase() === "ACTIVE";
+              const privileged = m.role === "OWNER" || m.role === "ADMIN";
+              const locked = isMe || (privileged && !canManagePrivileged);
               return (
                 <TableRow key={m.id}>
                   <TableCell>
@@ -96,18 +105,18 @@ export default function MembersPage() {
                   </TableCell>
                   <TableCell>
                     <div className="w-44">
-                      <SelectField value={m.role} disabled={isMe}
+                      <SelectField value={m.role} disabled={locked}
                         onChange={(v) => update.mutate({ id: m.id, body: { role: v } })}
-                        options={ROLES.map((r) => ({ value: r, label: titleCase(r) }))} />
+                        options={(privileged ? ROLES : grantableRoles).map((r) => ({ value: r, label: titleCase(r) }))} />
                     </div>
                   </TableCell>
                   <TableCell><StatusBadge status={m.status ?? "ACTIVE"} /></TableCell>
                   <TableCell>
-                    <Switch checked={active} disabled={isMe}
+                    <Switch checked={active} disabled={locked}
                       onCheckedChange={(checked) => update.mutate({ id: m.id, body: { status: checked ? "ACTIVE" : "INACTIVE" } })} />
                   </TableCell>
                   <TableCell className="text-right">
-                    {!isMe ? (
+                    {!locked ? (
                       <Button size="sm" variant="ghost" aria-label={`Remove ${mName(m)}`} onClick={() => setRemoving(m)}>
                         <Trash2 className="text-destructive" />
                       </Button>
@@ -120,7 +129,7 @@ export default function MembersPage() {
         </Table></CardContent></Card>
       )}
 
-      <InviteDialog open={inviteOpen} onOpenChange={setInviteOpen} />
+      <InviteDialog open={inviteOpen} onOpenChange={setInviteOpen} grantableRoles={grantableRoles} />
       <ConfirmDialog open={Boolean(removing)} onOpenChange={(o) => !o && setRemoving(null)}
         title={`Deactivate ${removing ? mName(removing) : ""}?`}
         description="They will lose access to this institute immediately. Their historical records stay intact."
@@ -130,7 +139,7 @@ export default function MembersPage() {
   );
 }
 
-function InviteDialog({ open, onOpenChange }: { open: boolean; onOpenChange: (o: boolean) => void }) {
+function InviteDialog({ open, onOpenChange, grantableRoles }: { open: boolean; onOpenChange: (o: boolean) => void; grantableRoles: Role[] }) {
   const [form, setForm] = React.useState({ name: "", email: "", phone: "", role: "TEACHER" });
   const invite = useApiMutation(
     () => api("/members/invite", { body: { ...form, phone: form.phone || undefined } }),
@@ -163,7 +172,7 @@ function InviteDialog({ open, onOpenChange }: { open: boolean; onOpenChange: (o:
           </div>
           <Field label="Role" hint="Students and parents are normally created through admission.">
             <SelectField value={form.role} onChange={(v) => setForm({ ...form, role: v })}
-              options={ROLES.filter((r) => r !== "OWNER").map((r) => ({ value: r, label: titleCase(r) }))} />
+              options={grantableRoles.map((r) => ({ value: r, label: titleCase(r) }))} />
           </Field>
           <DialogFooter>
             <Button type="button" variant="outline" onClick={() => onOpenChange(false)}>Cancel</Button>

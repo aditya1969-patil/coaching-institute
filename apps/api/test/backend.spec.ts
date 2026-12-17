@@ -14,13 +14,23 @@ import { BillingService, FeesService, verifyRazorpaySignature } from '../src/fee
 import { sniffUpload } from '../src/operations/operations';
 import { secretProblem } from '../src/common/env';
 import { AuthService } from '../src/auth/auth.service';
+import { MembersService } from '../src/members/members';
 import { sha256 } from '../src/common/helpers';
 import { createHmac } from 'crypto';
 
 // Refresh-token hashing requires a strong secret (no fallback, AUTH-20).
 process.env.JWT_ACCESS_SECRET = 'unit-test-access-secret-0123456789abcdef';
 process.env.JWT_REFRESH_SECRET = 'unit-test-refresh-secret-0123456789abcde';
-const realtime: any = { changed: vi.fn(), notifyUser: vi.fn(), disconnectUser: vi.fn() };
+const realtime: any = {
+  changed: vi.fn(),
+  notifyUser: vi.fn(),
+  disconnectUser: vi.fn(),
+  // MembersService awaits these on role/status changes (RT-06); the real
+  // gateway implements them, so the mock must too or update() throws.
+  syncUserRooms: vi.fn().mockResolvedValue(undefined),
+  evictFromInstitute: vi.fn().mockResolvedValue(undefined),
+  evictUser: vi.fn().mockResolvedValue(undefined),
+};
 const push: any = { removeUserSubscriptions: vi.fn(), sendToUsers: vi.fn() };
 const audit: any = { log: vi.fn() };
 const notifications: any = { notify: vi.fn(), notifyRoles: vi.fn(), parentsOf: vi.fn().mockResolvedValue([]) };
@@ -285,5 +295,60 @@ describe('JWT secret policy (AUTH-20)', () => {
     expect(secretProblem('JWT_ACCESS_SECRET', 'short')).toMatch(/too weak/);
     expect(secretProblem('JWT_ACCESS_SECRET', 'dev-access-secret-change-me-0123456789')).toMatch(/too weak/);
     expect(secretProblem('JWT_ACCESS_SECRET', 'a'.repeat(40))).toBeNull();
+  });
+});
+
+
+describe('members Owner/Admin protection (PR1)', () => {
+  const adminActor: any = { id: 'admin1', email: 'a@test.dev', name: 'Admin', isSuperAdmin: false };
+  const ownerActor: any = { id: 'owner1', email: 'o@test.dev', name: 'Owner', isSuperAdmin: false };
+  function membersSvc(targetRole: string) {
+    const target = {
+      id: 'm-target', userId: 'target1', instituteId: 'inst1', role: targetRole, status: 'ACTIVE',
+      createdAt: new Date(), user: { id: 'target1', name: 'Target', email: 't@test.dev', phone: null, avatarUrl: null },
+    };
+    const prisma: any = {
+      membership: {
+        findFirst: vi.fn().mockResolvedValue(target),
+        findUnique: vi.fn().mockResolvedValue(null),
+        count: vi.fn().mockResolvedValue(2),
+        update: vi.fn().mockImplementation(({ data }: any) => Promise.resolve({ ...target, ...data })),
+        create: vi.fn().mockResolvedValue(target),
+      },
+      user: { findUnique: vi.fn().mockResolvedValue(null), create: vi.fn() },
+      institute: { findUnique: vi.fn().mockResolvedValue({ id: 'inst1', name: 'Inst' }) },
+    };
+    return new MembersService(prisma, mail as any, realtime as any, audit as any, notifications as any);
+  }
+
+  it('Admin cannot demote, deactivate or remove an Owner', async () => {
+    const svc = membersSvc('OWNER');
+    await expect(svc.update(tenant(Role.ADMIN), adminActor, 'm-target', { role: Role.ADMIN }))
+      .rejects.toBeInstanceOf(ForbiddenException);
+    await expect(svc.update(tenant(Role.ADMIN), adminActor, 'm-target', { status: 'INACTIVE' as any }))
+      .rejects.toBeInstanceOf(ForbiddenException);
+    await expect(svc.remove(tenant(Role.ADMIN), adminActor, 'm-target'))
+      .rejects.toBeInstanceOf(ForbiddenException);
+  });
+
+  it('Admin cannot manage a peer Admin or invite/promote Admin, Owner or Super Admin', async () => {
+    const svc = membersSvc('ADMIN');
+    await expect(svc.update(tenant(Role.ADMIN), adminActor, 'm-target', { role: Role.TEACHER }))
+      .rejects.toBeInstanceOf(ForbiddenException);
+    await expect(svc.invite(tenant(Role.ADMIN), adminActor,
+      { name: 'New Admin', email: 'na@test.dev', role: Role.ADMIN } as any))
+      .rejects.toBeInstanceOf(ForbiddenException);
+    await expect(svc.invite(tenant(Role.ADMIN), adminActor,
+      { name: 'New Owner', email: 'no@test.dev', role: Role.OWNER } as any))
+      .rejects.toBeInstanceOf(ForbiddenException);
+    await expect(svc.invite(tenant(Role.OWNER), ownerActor,
+      { name: 'New Super', email: 'ns@test.dev', role: Role.SUPER_ADMIN } as any))
+      .rejects.toThrow(/Invalid role/);
+  });
+
+  it('Owner can demote an Admin (but last Owner stays protected)', async () => {
+    const svc = membersSvc('ADMIN');
+    await expect(svc.update(tenant(Role.OWNER), ownerActor, 'm-target', { role: Role.TEACHER }))
+      .resolves.toMatchObject({ role: 'TEACHER' });
   });
 });

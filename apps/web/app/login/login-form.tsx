@@ -21,16 +21,6 @@ const schema = z.object({
 });
 type Values = z.infer<typeof schema>;
 
-const DEMO = [
-  { label: "Owner", email: "owner@apex.dev", password: "Owner@12345" },
-  { label: "Admin", email: "admin@apex.dev", password: "Admin@12345" },
-  { label: "Receptionist", email: "reception@apex.dev", password: "Reception@12345" },
-  { label: "Teacher", email: "teacher@apex.dev", password: "Teacher@12345" },
-  { label: "Student", email: "student@apex.dev", password: "Student@12345" },
-  { label: "Parent", email: "parent@apex.dev", password: "Parent@12345" },
-  { label: "Super Admin", email: "super@platform.dev", password: "Super@12345" },
-];
-
 export function LoginForm() {
   const router = useRouter();
   const params = useSearchParams();
@@ -62,7 +52,7 @@ export function LoginForm() {
   const form = useForm<Values>({ resolver: zodResolver(schema), defaultValues: { email: "", password: "" } });
 
   async function onSubmit(values: Values) {
-    if (busy) return; // double-submit guard (demo buttons + Enter key)
+    if (busy) return; // double-submit guard (Enter key / double click)
     setBusy(true);
     try {
       const raw = await api<AuthResponse>("/auth/login", { body: values, tenant: false });
@@ -105,22 +95,6 @@ export function LoginForm() {
         </a>
       </Button>
 
-      <div className="mt-6 rounded-xl border border-dashed p-4">
-        <p className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">Demo accounts · Apex Academy</p>
-        <div className="mt-3 flex flex-wrap gap-2">
-          {DEMO.map((d) => (
-            <Button key={d.email} type="button" size="sm" variant="secondary" disabled={busy}
-              onClick={() => {
-                form.setValue("email", d.email);
-                form.setValue("password", d.password);
-                void form.handleSubmit(onSubmit)();
-              }}>
-              {d.label}
-            </Button>
-          ))}
-        </div>
-        <p className="mt-2 text-xs text-muted-foreground">Tap a role to log in instantly with its demo account.</p>
-      </div>
     </AuthShell>
   );
 }

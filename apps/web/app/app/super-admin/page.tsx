@@ -32,7 +32,7 @@ export default function SuperAdminPage() {
   if (!user?.isSuperAdmin) {
     return (
       <EmptyState title="Super Admin only"
-        description="This panel is restricted to the platform owner account (super@platform.dev in the demo)." />
+        description="This panel is restricted to platform super admin accounts." />
     );
   }
 

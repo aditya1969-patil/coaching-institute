@@ -1,6 +1,6 @@
 import { cookies } from "next/headers";
 import { NextResponse, type NextRequest } from "next/server";
-import { INSTITUTE_COOKIE, SESSION_COOKIE, serverApiUrl } from "@/lib/server-api";
+import { INSTITUTE_COOKIE, REFRESH_COOKIE, SESSION_COOKIE, serverApiUrl } from "@/lib/server-api";
 
 /**
  * Same-origin session bridge: the browser posts the API-issued access token
@@ -42,7 +42,7 @@ export async function POST(req: NextRequest) {
     const res = await fetch(`${serverApiUrl()}/auth/me`, {
       headers: { Authorization: `Bearer ${token}` },
       cache: "no-store",
-      signal: AbortSignal.timeout(5000),
+      signal: AbortSignal.timeout(15000),
     });
     if (!res.ok) return NextResponse.json({ error: "Token rejected by API" }, { status: 401 });
   } catch {
@@ -75,6 +75,7 @@ export async function DELETE(req: NextRequest) {
   if (!sameOrigin(req)) return NextResponse.json({ error: "Bad origin" }, { status: 403 });
   const jar = await cookies();
   jar.delete(SESSION_COOKIE);
+  jar.delete(REFRESH_COOKIE);
   jar.delete(INSTITUTE_COOKIE);
   return NextResponse.json({ ok: true });
 }

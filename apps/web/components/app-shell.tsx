@@ -8,7 +8,7 @@ import {
   Award, BarChart3, Bell, BookOpen, Building2, CalendarCheck, CalendarDays, CheckCheck,
   ChevronDown, ClipboardList, CreditCard, FileQuestion, GraduationCap, HelpCircle,
   LayoutDashboard, LogOut, Megaphone, Menu, NotebookPen, ScrollText, Search, Settings,
-  ShieldCheck, UserCircle, Users, UserCheck, Wallet, DoorOpen, Layers, Crown,
+  ShieldCheck, UserCircle, Users, UserCheck, Wallet, DoorOpen, Layers, Crown, Loader2,
 } from "lucide-react";
 import { Avatar, AvatarFallback } from "@/components/ui/avatar";
 import { Badge } from "@/components/ui/badge";
@@ -60,6 +60,28 @@ const NAV: { section: string; items: NavItem[] }[] = [
     { href: "/app/super-admin", label: "Super Admin", icon: ShieldCheck, roles: "SUPER" },
   ]},
 ];
+
+/**
+ * Route-level role guard. The sidebar already hides forbidden links, but a
+ * typed/bookmarked URL must not render the page either: forbidden routes
+ * redirect to the user's own dashboard (never to /login — they ARE logged
+ * in). Backend @Roles guards remain the real enforcement; this is UX +
+ * no-flash-of-forbidden-content. Profile is allowed for every role.
+ */
+function routeAllowed(pathname: string, role: Role | null, isSuperAdmin: boolean): boolean {
+  if (pathname === "/app/profile" || pathname.startsWith("/app/profile/")) return true;
+  if (pathname === "/app/super-admin" || pathname.startsWith("/app/super-admin/")) return isSuperAdmin;
+  if (isSuperAdmin) return true;
+  if (!role) return false;
+  for (const group of NAV) {
+    for (const item of group.items) {
+      if (pathname === item.href || pathname.startsWith(item.href + "/")) {
+        return item.roles === "ALL" ? true : item.roles === "SUPER" ? false : item.roles.includes(role);
+      }
+    }
+  }
+  return true; // unknown /app/* segment: let the page/404 handle it
+}
 
 interface Notification { id: string; title: string; body?: string; link?: string | null; isRead?: boolean; readAt?: string | null; createdAt: string }
 
@@ -272,6 +294,8 @@ export function AppShell({ children, initialUser, initialMemberships, initialIns
 }) {
   const router = useRouter();
   const storeUser = useAuth((s) => s.user);
+  const storeMemberships = useAuth((s) => s.memberships);
+  const storeActiveInstituteId = useAuth((s) => s.activeInstituteId);
   const logout = useAuth((s) => s.logout);
   const [mobileOpen, setMobileOpen] = React.useState(false);
   const user = storeUser ?? initialUser ?? null;
@@ -293,6 +317,14 @@ export function AppShell({ children, initialUser, initialMemberships, initialIns
   }, [initialUser, initialMemberships, initialInstituteId]);
 
   const pathname = usePathname();
+  const memberships = storeMemberships.length ? storeMemberships : initialMemberships ?? [];
+  const activeMembership =
+    memberships.find((m) => m.instituteId === (storeActiveInstituteId ?? initialInstituteId)) ??
+    memberships[0] ?? null;
+  const allowed = routeAllowed(pathname, activeMembership?.role ?? null, Boolean(user?.isSuperAdmin));
+  React.useEffect(() => {
+    if (!allowed) router.replace("/app/dashboard");
+  }, [allowed, router]);
   const mustChange = Boolean((storeUser ?? initialUser)?.mustChangePassword);
   React.useEffect(() => {
     if (mustChange && pathname !== "/app/profile") {
@@ -300,6 +332,15 @@ export function AppShell({ children, initialUser, initialMemberships, initialIns
       router.replace("/app/profile?forcePassword=1");
     }
   }, [mustChange, pathname, router]);
+
+  if (!allowed) {
+    return (
+      <div className="flex min-h-screen flex-col items-center justify-center gap-3" role="status" aria-busy="true">
+        <Loader2 className="h-8 w-8 animate-spin text-primary" />
+        <p className="text-sm text-muted-foreground">Redirecting to your dashboard…</p>
+      </div>
+    );
+  }
 
   async function doLogout() {
     try { await api("/auth/logout", { method: "POST", body: {}, tenant: false }); } catch { /* local logout anyway */ }
