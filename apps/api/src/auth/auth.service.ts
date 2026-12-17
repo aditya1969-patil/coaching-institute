@@ -117,14 +117,24 @@ export class AuthService {
     });
   }
 
-  private async createOtp(userId: string, email: string) {
+  /**
+   * OTP-01 (PR5 item 3): MailService reports whether EmailJS actually
+   * accepted the mail ({ delivered }). Callers used to ignore that and
+   * always claim "OTP sent", even when EmailJS was unconfigured or down.
+   * Returns true only when the provider accepted the mail. NOTE: "accepted"
+   * means EmailJS returned 200 (queued for delivery) — inbox delivery
+   * itself cannot be verified from here, so messages must say "sent", never
+   * "delivered to your inbox".
+   */
+  private async createOtp(userId: string, email: string): Promise<boolean> {
     const otp = String(randomInt(100000, 1000000)); // CSPRNG, not Math.random
     // verifyOtp only ever checks the newest VERIFY record, so issuing a new
     // OTP implicitly invalidates earlier ones.
     await this.prisma.otpCode.create({
       data: { userId, codeHash: sha256(otp), purpose: 'VERIFY', expiresAt: new Date(Date.now() + 10 * 60 * 1000) },
     });
-    await this.mail.sendOtp(email, otp);
+    const sent = await this.mail.sendOtp(email, otp);
+    return sent?.delivered === true;
   }
 
   async register(dto: { name: string; email: string; password: string }) {
@@ -138,7 +148,13 @@ export class AuthService {
       // original password/name — anyone can submit this form for someone
       // else's email. Only resend the OTP to the mailbox owner. If the owner
       // forgot the original password, the reset flow covers it after verify.
-      await this.createOtp(existing.id, email);
+      const sent = await this.createOtp(existing.id, email);
+      if (!sent) {
+        throw new HttpException(
+          'We could not send the verification email. Please try again in a moment — your account details were not changed.',
+          HttpStatus.BAD_GATEWAY,
+        );
+      }
       return { message: 'OTP sent to your email', email };
     }
     const user = await this.prisma.user.create({
@@ -149,7 +165,16 @@ export class AuthService {
         emailVerified: false,
       },
     });
-    await this.createOtp(user.id, email);
+    const sent = await this.createOtp(user.id, email);
+    if (!sent) {
+      // Account is created and the OTP record exists; only the email failed.
+      // 502 (not 500) so the client can say "email failed, retry" — the user
+      // can retry registration (existing-unverified path resends) or Resend.
+      throw new HttpException(
+        'We could not send the verification email. Your account was created — please try resending the code.',
+        HttpStatus.BAD_GATEWAY,
+      );
+    }
     return { message: 'OTP sent to your email', email };
   }
 
@@ -175,7 +200,16 @@ export class AuthService {
   async resendOtp(emailRaw: string) {
     const email = emailRaw.toLowerCase().trim();
     const user = await this.prisma.user.findUnique({ where: { email } });
-    if (user && !user.emailVerified) await this.createOtp(user.id, email);
+    if (user && !user.emailVerified) {
+      const sent = await this.createOtp(user.id, email);
+      if (!sent) {
+        throw new HttpException(
+          'We could not send the OTP email. Please check your connection and try again in a moment.',
+          HttpStatus.BAD_GATEWAY,
+        );
+      }
+      return { message: 'A new OTP has been sent to your email', email };
+    }
     return { message: 'If the account exists and is unverified, an OTP has been sent', email };
   }
 
@@ -297,6 +331,10 @@ export class AuthService {
     const email = emailRaw.toLowerCase().trim();
     const user = await this.prisma.user.findUnique({ where: { email } });
     if (user) {
+      // OTP-01 note: unlike register/resend, this message stays deliberately
+      // generic — reporting a mail failure here would reveal whether the
+      // email is registered (enumeration). The failure is still logged
+      // server-side by MailService (masked address) for ops to see.
       const token = randomToken();
       await this.prisma.otpCode.updateMany({
         where: { userId: user.id, purpose: 'RESET', usedAt: null },

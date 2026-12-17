@@ -14,6 +14,8 @@ import { BillingService, FeesService, verifyRazorpaySignature } from '../src/fee
 import { sniffUpload } from '../src/operations/operations';
 import { secretProblem } from '../src/common/env';
 import { AuthService } from '../src/auth/auth.service';
+import { EnquiriesService } from '../src/enquiries/enquiries';
+import { RealtimeGateway } from '../src/core/realtime.gateway';
 import { MembersService } from '../src/members/members';
 import { InstitutesService } from '../src/institutes/institutes';
 import { sha256 } from '../src/common/helpers';
@@ -330,7 +332,12 @@ describe('auth OTP flow', () => {
       refreshToken: { create: vi.fn().mockResolvedValue({}) },
     };
     const jwt: any = { signAsync: vi.fn().mockResolvedValue('access-token') };
-    const mailSvc: any = { sendOtp: vi.fn(), sendGeneric: vi.fn() };
+    // MailService contract: sendOtp resolves { delivered } — the OTP tests
+    // must mirror the real service (PR5: register fails when not delivered).
+    const mailSvc: any = {
+      sendOtp: vi.fn().mockResolvedValue({ delivered: true, fallback: false }),
+      sendGeneric: vi.fn(),
+    };
     return { svc: new AuthService(prisma, jwt, mailSvc, push, realtime), store, mailSvc };
   }
 
@@ -590,5 +597,159 @@ describe('one free institute per owner (PLAN-07)', () => {
     const superAdmin: any = { ...user, id: 'super1', isSuperAdmin: true };
     await expect(svc.create(superAdmin, dto)).resolves.toMatchObject({ id: 'inst-new' });
     expect(tx.institute.create).toHaveBeenCalled();
+  });
+});
+
+describe('Super Admin institute context (PR5 item 1)', () => {
+  const superAdmin: any = { id: 'sa1', email: 'sa@test.dev', name: 'Super', isSuperAdmin: true };
+  function guardWith(institute: any) {
+    const membershipFind = vi.fn().mockResolvedValue(null);
+    const prisma: any = {
+      institute: { findUnique: vi.fn().mockResolvedValue(institute) },
+      membership: { findUnique: membershipFind },
+    };
+    return { guard: new TenantGuard({ getAllAndOverride: () => false } as any, prisma), membershipFind };
+  }
+
+  it('Super Admin enters any institute with the header — no membership lookup, role SUPER_ADMIN', async () => {
+    const { guard, membershipFind } = guardWith({ id: 'inst1', plan: 'FREE', status: 'ACTIVE' });
+    const req: any = { headers: { 'x-institute-id': 'inst1' }, user: superAdmin };
+    await expect(guard.canActivate(ctxWith(req))).resolves.toBe(true);
+    expect(membershipFind).not.toHaveBeenCalled();
+    expect(req.tenant).toMatchObject({ instituteId: 'inst1', role: Role.SUPER_ADMIN });
+  });
+
+  it('Super Admin without the header still gets a clear 403 (context is required, not assumed)', async () => {
+    const { guard } = guardWith({ id: 'inst1', plan: 'FREE', status: 'ACTIVE' });
+    const req: any = { headers: {}, user: superAdmin };
+    await expect(guard.canActivate(ctxWith(req))).rejects.toBeInstanceOf(ForbiddenException);
+  });
+
+  it('Super Admin can enter even a suspended institute (platform oversight)', async () => {
+    const { guard } = guardWith({ id: 'inst1', plan: 'PRO', status: 'SUSPENDED' });
+    const req: any = { headers: { 'x-institute-id': 'inst1' }, user: superAdmin };
+    await expect(guard.canActivate(ctxWith(req))).resolves.toBe(true);
+    expect(req.tenant.instituteId).toBe('inst1');
+  });
+});
+
+describe('enquiry delete endpoint (PR5 item 2)', () => {
+  function enqSvc(existing: any) {
+    const prisma: any = {
+      enquiry: {
+        findFirst: vi.fn().mockResolvedValue(existing),
+        delete: vi.fn().mockResolvedValue(existing),
+      },
+    };
+    const svc = new EnquiriesService(prisma, mail as any, realtime as any, audit as any, notifications as any);
+    return { svc, prisma };
+  }
+  const t = tenant(Role.RECEPTIONIST);
+
+  it('deletes a tenant-scoped enquiry, emits realtime + audit', async () => {
+    const { svc, prisma } = enqSvc({ id: 'e1', instituteId: 'inst1', status: 'NEW' });
+    await expect(svc.remove(t, user, 'e1')).resolves.toMatchObject({ message: 'Enquiry deleted' });
+    expect(prisma.enquiry.delete).toHaveBeenCalledWith({ where: { id: 'e1' } });
+    expect(realtime.changed).toHaveBeenCalledWith('inst1', 'enquiries', 'deleted', 'e1');
+    expect(audit.log).toHaveBeenCalledWith('inst1', user.id, 'DELETE', 'enquiry', 'e1');
+  });
+
+  it('404s for an enquiry outside the tenant (no leak, no delete)', async () => {
+    const { svc, prisma } = enqSvc(null);
+    await expect(svc.remove(t, user, 'e1')).rejects.toBeInstanceOf(NotFoundException);
+    expect(prisma.enquiry.delete).not.toHaveBeenCalled();
+  });
+
+  it('refuses to delete a converted enquiry (it has an admission behind it)', async () => {
+    const { svc, prisma } = enqSvc({ id: 'e1', instituteId: 'inst1', status: 'CONVERTED' });
+    await expect(svc.remove(t, user, 'e1')).rejects.toThrow(/converted enquiry cannot be deleted/);
+    expect(prisma.enquiry.delete).not.toHaveBeenCalled();
+  });
+});
+
+describe('OTP mail honesty (PR5 item 3)', () => {
+  function otpSvc(delivered: boolean) {
+    const store: any = { user: null, otp: null };
+    const prisma: any = {
+      user: {
+        findUnique: vi.fn().mockImplementation(() => Promise.resolve(store.user)),
+        create: vi.fn().mockImplementation(({ data }: any) => { store.user = { id: 'u1', isSuperAdmin: false, ...data }; return Promise.resolve(store.user); }),
+        update: vi.fn().mockImplementation(({ data }: any) => { Object.assign(store.user, data); return Promise.resolve(store.user); }),
+      },
+      otpCode: {
+        create: vi.fn().mockImplementation(({ data }: any) => { store.otp = { id: 'o1', attempts: 0, usedAt: null, ...data }; return Promise.resolve(store.otp); }),
+        findFirst: vi.fn().mockResolvedValue(null),
+        updateMany: vi.fn().mockResolvedValue({ count: 0 }),
+        update: vi.fn().mockResolvedValue({}),
+      },
+      membership: { findMany: vi.fn().mockResolvedValue([]) },
+      refreshToken: { create: vi.fn().mockResolvedValue({}) },
+    };
+    const jwt: any = { signAsync: vi.fn().mockResolvedValue('access-token') };
+    const mailSvc: any = { sendOtp: vi.fn().mockResolvedValue({ delivered, fallback: !delivered }), sendGeneric: vi.fn() };
+    return { svc: new AuthService(prisma, jwt, mailSvc, push, realtime), store, mailSvc };
+  }
+
+  it('register succeeds only when the mail provider accepts the OTP', async () => {
+    const { svc } = otpSvc(true);
+    await expect(svc.register({ name: 'Test', email: 't@test.dev', password: 'Password@1' }))
+      .resolves.toEqual({ message: 'OTP sent to your email', email: 't@test.dev' });
+  });
+
+  it('register fails with 502 (account created, OTP stored) when the email does not go', async () => {
+    const { svc, store } = otpSvc(false);
+    await expect(svc.register({ name: 'Test', email: 't@test.dev', password: 'Password@1' }))
+      .rejects.toMatchObject({ status: 502 });
+    expect(store.user).toBeTruthy();
+    expect(store.otp).toBeTruthy();
+  });
+
+  it('resend fails with 502 when the email does not go, succeeds when it does', async () => {
+    const failing = otpSvc(false);
+    await failing.svc.register({ name: 'Test', email: 't@test.dev', password: 'Password@1' }).catch(() => undefined);
+    await expect(failing.svc.resendOtp('t@test.dev')).rejects.toMatchObject({ status: 502 });
+    const ok = otpSvc(true);
+    await ok.svc.register({ name: 'Test', email: 't@test.dev', password: 'Password@1' });
+    await expect(ok.svc.resendOtp('t@test.dev')).resolves.toMatchObject({ message: expect.stringContaining('sent') });
+  });
+});
+
+describe('realtime socket guard (PR5 item 4)', () => {
+  function gateway(verify: any) {
+    const jwt: any = { verifyAsync: verify };
+    const prisma: any = {
+      user: { findUnique: vi.fn().mockResolvedValue({ id: 'u1', tokenVersion: 0, mustChangePassword: false }) },
+    };
+    const rt: any = { syncSocketRooms: vi.fn().mockResolvedValue(undefined) };
+    return { gw: new RealtimeGateway(jwt, prisma, rt), prisma, rt };
+  }
+  const client = (token?: string) => ({
+    handshake: { auth: { token }, headers: {} },
+    disconnect: vi.fn(),
+    data: {},
+  }) as any;
+
+  it('unauthenticated connect (no token) disconnects silently, never throws', async () => {
+    const { gw } = gateway(vi.fn());
+    const c = client(undefined);
+    await expect(gw.handleConnection(c)).resolves.toBeUndefined();
+    expect(c.disconnect).toHaveBeenCalledWith(true);
+  });
+
+  it('invalid/expired token disconnects silently — verifyAsync throw must not escape to the log', async () => {
+    const { gw } = gateway(vi.fn().mockRejectedValue(new Error('jwt expired')));
+    const c = client('stale-token');
+    await expect(gw.handleConnection(c)).resolves.toBeUndefined();
+    expect(c.disconnect).toHaveBeenCalledWith(true);
+  });
+
+  it('valid token connects and joins rooms; disconnect clears the revalidate timer', async () => {
+    const { gw, rt } = gateway(vi.fn().mockResolvedValue({ sub: 'u1', tv: 0 }));
+    const c = client('good-token');
+    await gw.handleConnection(c);
+    expect(c.disconnect).not.toHaveBeenCalled();
+    expect(rt.syncSocketRooms).toHaveBeenCalledWith(c, 'u1');
+    expect(c.data.userId).toBe('u1');
+    gw.handleDisconnect(c);
   });
 });

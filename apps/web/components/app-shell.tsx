@@ -203,6 +203,27 @@ function SidebarContent({ onNavigate, initialUser, initialMemberships, initialIn
   const setActiveInstitute = useAuth((s) => s.setActiveInstitute);
   const qc = useQueryClient();
   const role = membership?.role ?? null;
+  const isSuperAdmin = Boolean(user?.isSuperAdmin);
+  const storeActiveInstituteId = useAuth((s) => s.activeInstituteId);
+  // PR5 item 1: a Super Admin has no memberships, so the switcher used to
+  // list nothing and the header said "No institute". Super Admins enter an
+  // institute from /app/super-admin; here we list every institute and show
+  // the entered one, reusing the cached super-admin list query.
+  const saInstitutes = useQuery({
+    queryKey: ["super-admin", "institutes"],
+    queryFn: () => api<{ id: string; name: string; slug: string; plan?: string }[]>("/super-admin/institutes"),
+    enabled: isSuperAdmin,
+  });
+  const saCurrent = useQuery({
+    queryKey: ["institute", "current", storeActiveInstituteId],
+    queryFn: () => api<{ id: string; name: string; slug: string; plan?: string }>("/institutes/current"),
+    enabled: isSuperAdmin && Boolean(storeActiveInstituteId),
+  });
+  const saInstitute = saCurrent.data ?? null;
+  const displayName = membership?.institute?.name ?? saInstitute?.name
+    ?? (isSuperAdmin ? "No institute selected" : "Apex");
+  const displayPlan = membership?.institute?.plan ?? saInstitute?.plan;
+  const displayRole = role ?? (isSuperAdmin ? "Super Admin" : null);
 
   const visible = (item: NavItem) =>
     item.roles === "SUPER" ? Boolean(user?.isSuperAdmin)
@@ -219,13 +240,13 @@ function SidebarContent({ onNavigate, initialUser, initialMemberships, initialIn
           <DropdownMenuTrigger asChild>
             <button type="button" className="flex w-full items-center gap-3 rounded-xl bg-white/10 px-3 py-2.5 text-left hover:bg-white/15">
               <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-gold font-bold text-gold-foreground">
-                {initials(membership?.institute?.name ?? "Apex")}
+                {initials(displayName)}
               </span>
               <span className="min-w-0 flex-1">
-                <span className="block truncate text-sm font-semibold">{membership?.institute?.name ?? "No institute"}</span>
+                <span className="block truncate text-sm font-semibold">{displayName}</span>
                 <span className="block text-xs text-sidebar-muted">
-                  {role ? titleCase(role) : user?.isSuperAdmin ? "Super Admin" : "—"}
-                  {membership?.institute?.plan ? ` · ${membership.institute.plan}` : ""}
+                  {displayRole ? titleCase(displayRole) : "—"}
+                  {displayPlan ? ` · ${displayPlan}` : ""}
                 </span>
               </span>
               <ChevronDown className="h-4 w-4 shrink-0 opacity-70" />
@@ -233,18 +254,33 @@ function SidebarContent({ onNavigate, initialUser, initialMemberships, initialIn
           </DropdownMenuTrigger>
           <DropdownMenuContent align="start" className="w-64">
             <DropdownMenuLabel>Switch institute</DropdownMenuLabel>
-            {memberships.map((m) => (
-              <DropdownMenuItem key={m.instituteId} onClick={async () => {
-                await setActiveInstitute(m.instituteId);
-                await qc.invalidateQueries().catch(() => undefined);
-                router.refresh(); // re-run SSR seed for the new tenant
-                toast.success(`Switched to ${m.institute.name}`);
-                onNavigate?.();
-              }}>
-                <Building2 /> <span className="flex-1 truncate">{m.institute.name}</span>
-                <Badge variant="secondary">{titleCase(m.role)}</Badge>
-              </DropdownMenuItem>
-            ))}
+            {isSuperAdmin ? (
+              (saInstitutes.data ?? []).map((inst) => (
+                <DropdownMenuItem key={inst.id} onClick={async () => {
+                  await setActiveInstitute(inst.id);
+                  await qc.invalidateQueries().catch(() => undefined);
+                  router.refresh(); // re-run SSR seed for the new tenant
+                  toast.success(`Switched to ${inst.name}`);
+                  onNavigate?.();
+                }}>
+                  <Building2 /> <span className="flex-1 truncate">{inst.name}</span>
+                  {inst.id === (storeActiveInstituteId ?? initialInstituteId) ? <Badge variant="secondary">Viewing</Badge> : null}
+                </DropdownMenuItem>
+              ))
+            ) : (
+              memberships.map((m) => (
+                <DropdownMenuItem key={m.instituteId} onClick={async () => {
+                  await setActiveInstitute(m.instituteId);
+                  await qc.invalidateQueries().catch(() => undefined);
+                  router.refresh(); // re-run SSR seed for the new tenant
+                  toast.success(`Switched to ${m.institute.name}`);
+                  onNavigate?.();
+                }}>
+                  <Building2 /> <span className="flex-1 truncate">{m.institute.name}</span>
+                  <Badge variant="secondary">{titleCase(m.role)}</Badge>
+                </DropdownMenuItem>
+              ))
+            )}
             <DropdownMenuSeparator />
             {freeOwnedMembership(memberships, user?.isSuperAdmin) ? (
               <DropdownMenuItem asChild>

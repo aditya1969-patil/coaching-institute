@@ -1,10 +1,13 @@
 "use client";
 import * as React from "react";
-import { Building2, Crown, GraduationCap, ShieldCheck, Users } from "lucide-react";
+import { useRouter } from "next/navigation";
+import { useQueryClient } from "@tanstack/react-query";
+import { Building2, Crown, GraduationCap, LogIn, ShieldCheck, Users } from "lucide-react";
 import {
   EmptyState, ErrorState, LoadingRows, PageHeader, SearchInput, SelectField, StatCard, StatusBadge,
 } from "@/components/common";
 import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
 import { Switch } from "@/components/ui/switch";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
@@ -21,6 +24,10 @@ interface Stats { institutes?: number; totalInstitutes?: number; students?: numb
 
 export default function SuperAdminPage() {
   const user = useAuth((s) => s.user);
+  const router = useRouter();
+  const qc = useQueryClient();
+  const activeInstituteId = useAuth((s) => s.activeInstituteId);
+  const setActiveInstitute = useAuth((s) => s.setActiveInstitute);
   const [search, setSearch] = React.useState("");
   const stats = useOne<Stats>(["super-admin", "stats"], "/super-admin/stats", Boolean(user?.isSuperAdmin));
   const institutes = useList<InstituteRow>(["super-admin", "institutes"], "/super-admin/institutes", Boolean(user?.isSuperAdmin));
@@ -63,6 +70,7 @@ export default function SuperAdminPage() {
           <TableHeader><TableRow>
             <TableHead>Institute</TableHead><TableHead>Members</TableHead><TableHead>Plan</TableHead>
             <TableHead>Status</TableHead><TableHead>Active</TableHead><TableHead>Created</TableHead>
+            <TableHead><span className="sr-only">Actions</span></TableHead>
           </TableRow></TableHeader>
           <TableBody>
             {rows.map((i) => {
@@ -87,6 +95,25 @@ export default function SuperAdminPage() {
                       onCheckedChange={(checked) => update.mutate({ id: i.id, body: { status: checked ? "ACTIVE" : "SUSPENDED" } })} />
                   </TableCell>
                   <TableCell>{i.createdAt ? fmtDate(i.createdAt) : "—"}</TableCell>
+                  <TableCell>
+                    {activeInstituteId === i.id ? (
+                      <Badge variant="secondary">Viewing</Badge>
+                    ) : (
+                      <Button size="sm" variant="outline"
+                        onClick={async () => {
+                          // PR5 item 1: entering an institute sets the active
+                          // institute (cookie + store) so every tenant page
+                          // sends X-Institute-Id; without this the Super Admin
+                          // had no institute context at all.
+                          await setActiveInstitute(i.id);
+                          await qc.invalidateQueries().catch(() => undefined);
+                          router.push("/app/dashboard");
+                          router.refresh();
+                        }}>
+                        <LogIn className="h-3.5 w-3.5" /> Enter
+                      </Button>
+                    )}
+                  </TableCell>
                 </TableRow>
               );
             })}

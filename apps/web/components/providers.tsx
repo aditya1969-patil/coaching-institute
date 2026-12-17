@@ -53,7 +53,20 @@ function Realtime() {
   const instituteId = useAuth((s) => s.activeInstituteId);
   React.useEffect(() => {
     if (!token) return;
-    const socket: Socket = io(SOCKET_URL, { auth: { token }, transports: ["websocket", "polling"] });
+    // Reconnection is capped (PR5 item 4): an expired/stale token used to
+    // reconnect forever, and each unauthenticated attempt could log a server
+    // authorization error. The gateway disconnects unauthenticated sockets
+    // silently; the client stops after a few tries and reconnects only when
+    // a fresh token (new effect run) exists.
+    const socket: Socket = io(SOCKET_URL, {
+      auth: { token },
+      transports: ["websocket", "polling"],
+      reconnectionAttempts: 5,
+      reconnectionDelay: 1000,
+      reconnectionDelayMax: 10000,
+    });
+    // Silent: a failed handshake is expected for stale tokens, not an error.
+    socket.on("connect_error", () => undefined);
     const join = () => { if (instituteId) socket.emit("join", { instituteId }); };
     socket.on("connect", join);
     socket.on("resource:changed", (payload: { resource?: string }) => {

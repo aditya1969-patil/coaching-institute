@@ -27,21 +27,26 @@ export default async function DashboardPage() {
   }
   const role = session.active?.role ?? null;
   const instituteId = session.active?.instituteId ?? null;
-  const isAdmin = role === "OWNER" || role === "ADMIN";
-  const isReception = role === "RECEPTIONIST";
-  const isTeacher = role === "TEACHER";
-  const isStudentOrParent = role === "STUDENT" || role === "PARENT";
+  // PR5 item 1: a Super Admin viewing an institute acts as its admin for
+  // dashboard data (overview/dues/enquiries/attendance). Without an entered
+  // institute there is no tenant, so the role stays null and the platform
+  // card (no tenant queries) renders instead.
+  const effectiveRole = role === "SUPER_ADMIN" ? (instituteId ? "ADMIN" : null) : role;
+  const isAdmin = effectiveRole === "OWNER" || effectiveRole === "ADMIN";
+  const isReception = effectiveRole === "RECEPTIONIST";
+  const isTeacher = effectiveRole === "TEACHER";
+  const isStudentOrParent = effectiveRole === "STUDENT" || effectiveRole === "PARENT";
   const auth = { token: session.token, instituteId, timeoutMs: 2500 };
 
   const [overview, today, announcements, dues, enquiries, attendanceSummary, availableTests, notifications] =
     await Promise.all([
       isAdmin ? serverFetch<Rec>("/reports/overview", auth) : null,
-      role ? serverFetch<unknown>("/timetable/today", auth) : null,
-      role ? serverFetch<unknown>("/announcements", auth) : null,
+      effectiveRole ? serverFetch<unknown>("/timetable/today", auth) : null,
+      effectiveRole ? serverFetch<unknown>("/announcements", auth) : null,
       isAdmin || isReception || isStudentOrParent ? serverFetch<unknown>("/fees/dues", auth) : null,
       isAdmin || isReception ? serverFetch<unknown>("/enquiries", auth) : null,
       isAdmin || isTeacher ? serverFetch<Rec>("/attendance/summary", auth) : null,
-      role === "STUDENT" ? serverFetch<unknown>("/tests/available", auth) : null,
+      effectiveRole === "STUDENT" ? serverFetch<unknown>("/tests/available", auth) : null,
       serverFetch<unknown>("/notifications", auth),
     ]);
 
@@ -63,7 +68,7 @@ export default async function DashboardPage() {
       fetchedAt={Date.now()}
       fallbackUserName={session.user.name}
       fallbackInstituteName={session.active?.institute?.name}
-      fallbackRole={role}
+      fallbackRole={effectiveRole}
       isSuperAdmin={Boolean(session.user.isSuperAdmin)}
     />
   );
