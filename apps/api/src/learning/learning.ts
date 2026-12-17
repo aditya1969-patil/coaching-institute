@@ -10,7 +10,7 @@ import { randomBytes } from 'node:crypto';
 import { Audience, DoubtStatus, instituteCalendarDate, MaterialType, Role } from '@coaching/shared';
 import { PrismaService } from '../prisma/prisma.service';
 import { CurrentUser, NoTenant, RequestUser, Roles, Tenant, TenantContext } from '../common/decorators';
-import { enrolledBatchIds, visibleStudentIds } from '../common/scope';
+import { scopedBatchIds, visibleStudentIds } from '../common/scope';
 import { storeUpload, uploadInterceptor } from '../operations/operations';
 import { RealtimeService } from '../core/realtime.gateway';
 import { AuditService, NotificationsService } from '../core/notifications.service';
@@ -69,6 +69,8 @@ export class GradeHomeworkDto {
   @IsOptional() @Trim() @IsString() @MaxLength(2000) feedback?: string;
 }
 export class DoubtDto {
+  /** Parent asking on behalf of a child: which child (must be ACTIVE-linked). */
+  @IsOptional() @Trim() @IsString() @MaxLength(64) studentId?: string;
   @IsOptional() @Trim() @IsString() @MaxLength(300) title?: string;
   @IsOptional() @Trim() @IsString() @MaxLength(5000) body?: string;
   @IsOptional() @Trim() @IsString() @MaxLength(64) subjectId?: string;
@@ -97,9 +99,20 @@ export class LearningService {
   ) {}
 
   private async batchScope(t: TenantContext, user: RequestUser): Promise<string[] | null> {
-    const visible = await visibleStudentIds(this.prisma, user, t);
-    if (visible === null) return null;
-    return enrolledBatchIds(this.prisma, t.instituteId, visible);
+    // PR7 item 4: teacher = assigned batches; student/parent = enrolled.
+    return scopedBatchIds(this.prisma, user, t);
+  }
+  /** Teacher writes must target their own batch (when a batch is given). */
+  private async assertTeacherBatch(t: TenantContext, user: RequestUser, batchId?: string | null, required = false) {
+    if (t.role !== Role.TEACHER) return;
+    const scope = (await this.batchScope(t, user)) ?? [];
+    if ((!batchId && required) || (batchId && !scope.includes(batchId))) {
+      throw new ForbiddenException('Teachers can do this only for their own batches');
+    }
+  }
+  private async notifyStudentsAndParents(t: TenantContext, studentIds: string[], title: string, body: string, link: string, type: string) {
+    const parentIds = (await Promise.all(studentIds.map((id) => this.notifications.parentsOf(t.instituteId, id)))).flat();
+    await this.notifications.notify([...studentIds, ...parentIds], t.instituteId, title, body, link, type);
   }
   /** Batch FK must belong to this institute (TEN-10/FORM-GEN-06). */
   private async assertOwnBatch(t: TenantContext, batchId?: string | null) {
@@ -114,6 +127,7 @@ export class LearningService {
     if (type !== undefined && !Object.values(MaterialType).includes(type as MaterialType)) {
       throw new BadRequestException(`type must be one of ${Object.values(MaterialType).join(', ')}`);
     }
+    if (t.role === Role.RECEPTIONIST) throw new ForbiddenException('Receptionist cannot view study material');
     const scope = await this.batchScope(t, user);
     // A student/parent asking for another batch's materials gets nothing,
     // even by passing batchId explicitly.
@@ -123,7 +137,7 @@ export class LearningService {
         instituteId: t.instituteId,
         ...(chapterId ? { chapterId } : {}),
         ...(type ? { type: type as any } : {}),
-        ...(batchId ? { batchId } : scope ? { OR: [{ batchId: null }, { batchId: { in: scope } }] } : {}),
+        ...(batchId ? { batchId } : scope ? { OR: [{ batchId: null }, { batchId: { in: scope } }, ...(t.role === Role.TEACHER ? [{ uploadedById: user.id }] : [])] } : {}),
       },
       include: { chapter: { select: { id: true, title: true } }, batch: { select: { id: true, name: true } } },
       orderBy: { createdAt: 'desc' },
@@ -139,6 +153,7 @@ export class LearningService {
       if (!c) throw new NotFoundException('Chapter not found');
     }
     await this.assertOwnBatch(t, dto.batchId);
+    await this.assertTeacherBatch(t, user, dto.batchId);
     const m = await this.prisma.material.create({
       data: {
         instituteId: t.instituteId, title: dto.title, type: (dto.type ?? 'PDF') as any,
@@ -165,11 +180,12 @@ export class LearningService {
 
   // Homework
   async homework(t: TenantContext, user: RequestUser, limit?: string, offset?: string) {
+    if (t.role === Role.RECEPTIONIST) throw new ForbiddenException('Receptionist cannot view homework');
     const scope = await this.batchScope(t, user);
     const rows = await this.prisma.homework.findMany({
       where: {
         instituteId: t.instituteId,
-        ...(scope ? { OR: [{ batchId: null }, { batchId: { in: scope } }] } : {}),
+        ...(scope ? { OR: [{ batchId: { in: scope } }, ...(t.role === Role.TEACHER ? [{ createdById: user.id }] : [{ batchId: null }])] } : {}),
       },
       include: {
         batch: { select: { id: true, name: true } },
@@ -196,6 +212,7 @@ export class LearningService {
   async createHomework(t: TenantContext, user: RequestUser, dto: HomeworkDto) {
     if (!dto.title) throw new BadRequestException('title is required');
     await this.assertOwnBatch(t, dto.batchId);
+    await this.assertTeacherBatch(t, user, dto.batchId, true);
     // PR6 item 4: due date is required end-to-end — homework without one
     // showed no deadline and could never be overdue.
     if (!dto.dueAt) throw new BadRequestException('dueAt (due date) is required');
@@ -227,8 +244,14 @@ export class LearningService {
     if (dto.batchId) {
       const enr = await this.prisma.enrollment.findMany({ where: { batchId: dto.batchId, instituteId: t.instituteId } });
       studentIds = enr.map((e) => e.studentId);
+    } else {
+      // Batch-less homework is institute-wide: notify every student (+parents).
+      const members = await this.prisma.membership.findMany({
+        where: { instituteId: t.instituteId, role: 'STUDENT', status: 'ACTIVE' }, select: { userId: true },
+      });
+      studentIds = members.map((m) => m.userId);
     }
-    await this.notifications.notify(studentIds, t.instituteId, 'New homework', dto.title, '/app/homework', 'HOMEWORK');
+    await this.notifyStudentsAndParents(t, studentIds, 'New homework', dto.title, '/app/homework', 'HOMEWORK');
     this.realtime.changed(t.instituteId, 'homework', 'created', h.id);
     await this.audit.log(t.instituteId, user.id, 'CREATE', 'homework', h.id);
     return h;
@@ -269,15 +292,20 @@ export class LearningService {
     return sub;
   }
   async gradeSubmission(t: TenantContext, user: RequestUser, id: string, dto: GradeHomeworkDto) {
-    const sub = await this.prisma.homeworkSubmission.findFirst({ where: { id, instituteId: t.instituteId } });
+    const sub = await this.prisma.homeworkSubmission.findFirst({
+      where: { id, instituteId: t.instituteId }, include: { homework: { select: { batchId: true, createdById: true } } },
+    });
     if (!sub) throw new NotFoundException('Submission not found');
+    if (t.role === Role.TEACHER && sub.homework.createdById !== user.id) {
+      await this.assertTeacherBatch(t, user, sub.homework.batchId, true);
+    }
     if (dto.marks === undefined && !dto.feedback) {
       throw new BadRequestException('Provide marks or feedback');
     }
     const updated = await this.prisma.homeworkSubmission.update({
       where: { id }, data: { marks: dto.marks, feedback: dto.feedback },
     });
-    await this.notifications.notify([sub.studentId], t.instituteId, 'Homework graded', `Marks: ${dto.marks ?? '-'}`, '/app/homework', 'HOMEWORK');
+    await this.notifyStudentsAndParents(t, [sub.studentId], 'Homework graded', `Marks: ${dto.marks ?? '-'}`, '/app/homework', 'HOMEWORK');
     this.realtime.changed(t.instituteId, 'homework', 'updated', sub.homeworkId);
     await this.audit.log(t.instituteId, user.id, 'GRADE', 'homeworkSubmission', id);
     return updated;
@@ -288,6 +316,7 @@ export class LearningService {
     if (status !== undefined && !Object.values(DoubtStatus).includes(status as DoubtStatus)) {
       throw new BadRequestException(`status must be one of ${Object.values(DoubtStatus).join(', ')}`);
     }
+    if (t.role === Role.RECEPTIONIST) throw new ForbiddenException('Receptionist cannot view doubts');
     const visible = await visibleStudentIds(this.prisma, user, t);
     return this.prisma.doubt.findMany({
       where: {
@@ -302,33 +331,70 @@ export class LearningService {
   }
   async createDoubt(t: TenantContext, user: RequestUser, dto: DoubtDto) {
     if (!dto.title || !dto.body) throw new BadRequestException('title and body are required');
+    // PR7 item 3: a parent asks on behalf of a named child (the UI showed
+    // this but the API was student-only, so it silently failed / misfiled).
+    let studentId = user.id;
+    if (t.role === Role.PARENT) {
+      const visible = (await visibleStudentIds(this.prisma, user, t)) ?? [];
+      if (!dto.studentId || !visible.includes(dto.studentId)) {
+        throw new BadRequestException('Select which child this doubt is for');
+      }
+      studentId = dto.studentId;
+    }
     if (dto.subjectId) {
       const s = await this.prisma.subject.findFirst({ where: { id: dto.subjectId, instituteId: t.instituteId } });
       if (!s) throw new NotFoundException('Subject not found');
     }
     const d = await this.prisma.doubt.create({
-      data: { instituteId: t.instituteId, studentId: user.id, title: dto.title, body: dto.body, subjectId: dto.subjectId || null },
+      data: { instituteId: t.instituteId, studentId, title: dto.title, body: dto.body, subjectId: dto.subjectId || null },
     });
-    await this.notifications.notifyRoles(t.instituteId, ['TEACHER', 'ADMIN', 'OWNER'], 'New doubt', dto.title, '/app/doubts', 'DOUBT');
+    // Notify the child's own teachers + admins, not every teacher.
+    const batchIds = await scopedBatchIds(this.prisma, { ...user, id: studentId } as RequestUser, { ...t, role: Role.STUDENT });
+    const [batches, slots, admins] = await Promise.all([
+      this.prisma.batch.findMany({ where: { instituteId: t.instituteId, id: { in: batchIds ?? [] } }, select: { teacherId: true } }),
+      this.prisma.timetableEntry.findMany({ where: { instituteId: t.instituteId, batchId: { in: batchIds ?? [] } }, select: { teacherId: true } }),
+      this.prisma.membership.findMany({
+        where: { instituteId: t.instituteId, status: 'ACTIVE', role: { in: ['OWNER', 'ADMIN'] } }, select: { userId: true },
+      }),
+    ]);
+    const teacherIds = [...batches.map((b) => b.teacherId), ...slots.map((x) => x.teacherId)].filter(Boolean) as string[];
+    await this.notifications.notify(
+      [...teacherIds, ...admins.map((m) => m.userId)], t.instituteId, 'New doubt', dto.title, '/app/doubts', 'DOUBT',
+    );
     this.realtime.changed(t.instituteId, 'doubts', 'created', d.id);
     return d;
   }
   async replyDoubt(t: TenantContext, user: RequestUser, id: string, dto: DoubtDto) {
     const d = await this.prisma.doubt.findFirst({ where: { id, instituteId: t.instituteId } });
     if (!d) throw new NotFoundException('Doubt not found');
+    if (t.role === Role.TEACHER) {
+      const visible = (await visibleStudentIds(this.prisma, user, t)) ?? [];
+      if (!visible.includes(d.studentId)) throw new NotFoundException('Doubt not found');
+    }
     const reply = dto.reply ?? dto.body;
     if (!reply) throw new BadRequestException('reply is required');
     const updated = await this.prisma.doubt.update({
       where: { id },
       data: { reply, repliedById: user.id, status: 'ANSWERED' },
     });
-    await this.notifications.notify([d.studentId], t.instituteId, 'Doubt answered', d.title, '/app/doubts', 'DOUBT');
+    await this.notifyStudentsAndParents(t, [d.studentId], 'Doubt answered', d.title, '/app/doubts', 'DOUBT');
     this.realtime.changed(t.instituteId, 'doubts', 'updated', id);
     return updated;
   }
   async updateDoubt(t: TenantContext, user: RequestUser, id: string, dto: DoubtDto) {
     const d = await this.prisma.doubt.findFirst({ where: { id, instituteId: t.instituteId } });
     if (!d) throw new NotFoundException('Doubt not found');
+    if (t.role === Role.TEACHER) {
+      const visible = (await visibleStudentIds(this.prisma, user, t)) ?? [];
+      if (!visible.includes(d.studentId)) throw new NotFoundException('Doubt not found');
+    }
+    if (t.role === Role.PARENT) {
+      const visible = (await visibleStudentIds(this.prisma, user, t)) ?? [];
+      if (!visible.includes(d.studentId)) throw new NotFoundException('Doubt not found');
+      if (dto.status && dto.status === DoubtStatus.ANSWERED) {
+        throw new ForbiddenException('Only a teacher can mark a doubt as answered');
+      }
+    }
     if (t.role === Role.STUDENT) {
       if (d.studentId !== user.id) throw new NotFoundException('Doubt not found');
       // A student may edit their question and mark it resolved/reopen it,
@@ -353,20 +419,25 @@ export class LearningService {
     if (audience !== undefined && !Object.values(Audience).includes(audience as Audience)) {
       throw new BadRequestException(`audience must be one of ${Object.values(Audience).join(', ')}`);
     }
+    // PR7 item 6 audience matrix: Owner/Admin/Super see all; Receptionist
+    // only Everyone; Teacher Everyone+Teachers+own batches; Student
+    // Everyone+Students+enrolled batches; Parent Everyone+Parents+
+    // children's batches. (Before: receptionist saw Teachers/Parents,
+    // teacher saw Students + every batch, parent missed batch notices.)
     let audienceWhere: any = {};
-    if (t.role === Role.STUDENT) {
+    if (t.role === Role.STUDENT || t.role === Role.PARENT || t.role === Role.TEACHER) {
       const scope = (await this.batchScope(t, user)) ?? [];
+      const own = t.role === Role.STUDENT ? 'STUDENTS' : t.role === Role.PARENT ? 'PARENTS' : 'TEACHERS';
       audienceWhere = {
         OR: [
           { audience: 'ALL' },
-          { audience: 'STUDENTS' },
+          { audience: own },
           { audience: 'BATCH', batchId: { in: scope } },
+          ...(t.role === Role.TEACHER ? [{ createdById: user.id }] : []),
         ],
       };
-    } else if (t.role === Role.PARENT) {
-      audienceWhere = { audience: { in: ['ALL', 'PARENTS'] } };
-    } else if (t.role === Role.TEACHER) {
-      audienceWhere = { audience: { not: 'PARENTS' } };
+    } else if (t.role === Role.RECEPTIONIST) {
+      audienceWhere = { audience: 'ALL' };
     }
     return this.prisma.announcement.findMany({
       where: {
@@ -387,6 +458,12 @@ export class LearningService {
       throw new BadRequestException('batchId is required for a batch announcement');
     }
     await this.assertOwnBatch(t, dto.batchId);
+    if (t.role === Role.TEACHER) {
+      if (audience === Audience.PARENTS || audience === Audience.TEACHERS) {
+        throw new ForbiddenException('Teachers can announce to everyone, students, or their own batch');
+      }
+      if (audience === Audience.BATCH) await this.assertTeacherBatch(t, user, dto.batchId, true);
+    }
     const a = await this.prisma.announcement.create({
       data: {
         instituteId: t.instituteId, title: dto.title, body: dto.body,
@@ -398,7 +475,9 @@ export class LearningService {
     let userIds: string[] = [];
     if (a.audience === 'BATCH' && a.batchId) {
       const enr = await this.prisma.enrollment.findMany({ where: { batchId: a.batchId, instituteId: t.instituteId } });
-      userIds = enr.map((e) => e.studentId);
+      const studentIds = enr.map((e) => e.studentId);
+      const parentIds = (await Promise.all(studentIds.map((id) => this.notifications.parentsOf(t.instituteId, id)))).flat();
+      userIds = [...studentIds, ...parentIds];
     } else {
       const roleFilter =
         a.audience === 'STUDENTS' ? ['STUDENT'] :
@@ -417,6 +496,10 @@ export class LearningService {
 
   // Certificates
   async createCertificate(t: TenantContext, user: RequestUser, dto: CertificateDto) {
+    if (t.role === Role.TEACHER) {
+      const visible = (await visibleStudentIds(this.prisma, user, t)) ?? [];
+      if (!visible.includes(dto.studentId)) throw new NotFoundException('Student not found');
+    }
     const member = await this.prisma.membership.findFirst({
       where: { instituteId: t.instituteId, userId: dto.studentId, role: 'STUDENT', status: 'ACTIVE' },
     });
@@ -468,7 +551,7 @@ export class LearningService {
       }
     }
     if (!cert) throw new BadRequestException('Could not issue certificate, please retry');
-    await this.notifications.notify([dto.studentId], t.instituteId, 'Certificate issued', cert.title, '/app/certificates', 'CERTIFICATE');
+    await this.notifyStudentsAndParents(t, [dto.studentId], 'Certificate issued', cert.title, '/app/certificates', 'CERTIFICATE');
     this.realtime.changed(t.instituteId, 'certificates', 'created', cert.id);
     await this.audit.log(t.instituteId, user.id, 'CREATE', 'certificate', cert.id);
     return cert;
@@ -492,9 +575,10 @@ export class LearningService {
       ...page(limit, offset),
     });
   }
-  listCertificates(t: TenantContext, limit?: string, offset?: string) {
+  async listCertificates(t: TenantContext, user: RequestUser, limit?: string, offset?: string) {
+    const visible = await visibleStudentIds(this.prisma, user, t);
     return this.prisma.certificate.findMany({
-      where: { instituteId: t.instituteId },
+      where: { instituteId: t.instituteId, ...(visible ? { studentId: { in: visible } } : {}) },
       include: {
         student: { select: { id: true, name: true } },
         course: { select: { id: true, name: true } },
@@ -524,11 +608,11 @@ export class LearningService {
 @Controller()
 export class LearningController {
   constructor(private svc: LearningService) {}
-  @Get('materials') materials(@Tenant() t: TenantContext, @CurrentUser() u: RequestUser, @Query('chapterId') c?: string, @Query('batchId') b?: string, @Query('limit') l?: string, @Query('offset') o?: string, @Query('type') ty?: string) { return this.svc.materials(t, u, c, b, l, o, ty); }
+  @Roles(Role.OWNER, Role.ADMIN, Role.TEACHER, Role.STUDENT, Role.PARENT) @Get('materials') materials(@Tenant() t: TenantContext, @CurrentUser() u: RequestUser, @Query('chapterId') c?: string, @Query('batchId') b?: string, @Query('limit') l?: string, @Query('offset') o?: string, @Query('type') ty?: string) { return this.svc.materials(t, u, c, b, l, o, ty); }
   @Roles(Role.OWNER, Role.ADMIN, Role.TEACHER) @Post('materials') createMaterial(@Tenant() t: TenantContext, @CurrentUser() u: RequestUser, @Body() d: MaterialDto) { return this.svc.createMaterial(t, u, d); }
   @Roles(Role.OWNER, Role.ADMIN, Role.TEACHER) @Delete('materials/:id') deleteMaterial(@Tenant() t: TenantContext, @CurrentUser() u: RequestUser, @Param('id') id: string) { return this.svc.deleteMaterial(t, u, id); }
 
-  @Get('homework') homework(@Tenant() t: TenantContext, @CurrentUser() u: RequestUser, @Query('limit') l?: string, @Query('offset') o?: string) { return this.svc.homework(t, u, l, o); }
+  @Roles(Role.OWNER, Role.ADMIN, Role.TEACHER, Role.STUDENT, Role.PARENT) @Get('homework') homework(@Tenant() t: TenantContext, @CurrentUser() u: RequestUser, @Query('limit') l?: string, @Query('offset') o?: string) { return this.svc.homework(t, u, l, o); }
   @Roles(Role.OWNER, Role.ADMIN, Role.TEACHER) @Post('homework') createHomework(@Tenant() t: TenantContext, @CurrentUser() u: RequestUser, @Body() d: HomeworkDto) { return this.svc.createHomework(t, u, d); }
   // JSON {text,fileUrl} or multipart with a `file` part (student upload path).
   @Roles(Role.STUDENT)
@@ -541,16 +625,16 @@ export class LearningController {
   }
   @Roles(Role.OWNER, Role.ADMIN, Role.TEACHER) @Patch('homework/submissions/:id') grade(@Tenant() t: TenantContext, @CurrentUser() u: RequestUser, @Param('id') id: string, @Body() d: GradeHomeworkDto) { return this.svc.gradeSubmission(t, u, id, d); }
 
-  @Get('doubts') doubts(@Tenant() t: TenantContext, @CurrentUser() u: RequestUser, @Query('limit') l?: string, @Query('offset') o?: string, @Query('status') s?: string) { return this.svc.doubts(t, u, l, o, s); }
-  @Roles(Role.STUDENT) @Post('doubts') createDoubt(@Tenant() t: TenantContext, @CurrentUser() u: RequestUser, @Body() d: DoubtDto) { return this.svc.createDoubt(t, u, d); }
+  @Roles(Role.OWNER, Role.ADMIN, Role.TEACHER, Role.STUDENT, Role.PARENT) @Get('doubts') doubts(@Tenant() t: TenantContext, @CurrentUser() u: RequestUser, @Query('limit') l?: string, @Query('offset') o?: string, @Query('status') s?: string) { return this.svc.doubts(t, u, l, o, s); }
+  @Roles(Role.STUDENT, Role.PARENT) @Post('doubts') createDoubt(@Tenant() t: TenantContext, @CurrentUser() u: RequestUser, @Body() d: DoubtDto) { return this.svc.createDoubt(t, u, d); }
   @Roles(Role.OWNER, Role.ADMIN, Role.TEACHER) @Post('doubts/:id/reply') replyDoubt(@Tenant() t: TenantContext, @CurrentUser() u: RequestUser, @Param('id') id: string, @Body() d: DoubtDto) { return this.svc.replyDoubt(t, u, id, d); }
-  @Roles(Role.OWNER, Role.ADMIN, Role.TEACHER, Role.STUDENT) @Patch('doubts/:id') updateDoubt(@Tenant() t: TenantContext, @CurrentUser() u: RequestUser, @Param('id') id: string, @Body() d: DoubtDto) { return this.svc.updateDoubt(t, u, id, d); }
+  @Roles(Role.OWNER, Role.ADMIN, Role.TEACHER, Role.STUDENT, Role.PARENT) @Patch('doubts/:id') updateDoubt(@Tenant() t: TenantContext, @CurrentUser() u: RequestUser, @Param('id') id: string, @Body() d: DoubtDto) { return this.svc.updateDoubt(t, u, id, d); }
 
   @Get('announcements') announcements(@Tenant() t: TenantContext, @CurrentUser() u: RequestUser, @Query('limit') l?: string, @Query('offset') o?: string, @Query('audience') a?: string) { return this.svc.announcements(t, u, l, o, a); }
   @Roles(Role.OWNER, Role.ADMIN, Role.TEACHER) @Post('announcements') createAnnouncement(@Tenant() t: TenantContext, @CurrentUser() u: RequestUser, @Body() d: AnnouncementDto) { return this.svc.createAnnouncement(t, u, d); }
 
   @Roles(Role.OWNER, Role.ADMIN, Role.TEACHER) @Post('certificates') createCert(@Tenant() t: TenantContext, @CurrentUser() u: RequestUser, @Body() d: CertificateDto) { return this.svc.createCertificate(t, u, d); }
-  @Roles(Role.OWNER, Role.ADMIN, Role.TEACHER) @Get('certificates') listCerts(@Tenant() t: TenantContext, @Query('limit') l?: string, @Query('offset') o?: string) { return this.svc.listCertificates(t, l, o); }
+  @Roles(Role.OWNER, Role.ADMIN, Role.TEACHER) @Get('certificates') listCerts(@Tenant() t: TenantContext, @CurrentUser() u: RequestUser, @Query('limit') l?: string, @Query('offset') o?: string) { return this.svc.listCertificates(t, u, l, o); }
   @Get('certificates/mine') myCerts(@Tenant() t: TenantContext, @CurrentUser() u: RequestUser, @Query('limit') l?: string, @Query('offset') o?: string) { return this.svc.myCertificates(t, u, l, o); }
   // PUB-08: rate-limit certificate guessing (10/min/IP).
   @NoTenant() @Throttle({ default: { limit: 10, ttl: 60_000 } }) @Get('certificates/:id')

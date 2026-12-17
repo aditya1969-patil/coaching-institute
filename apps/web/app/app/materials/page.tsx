@@ -45,7 +45,7 @@ export default function MaterialsPage() {
 
   return (
     <div>
-      <PageHeader title="Study Material" description="Chapter-wise PDFs, videos, links and notes for your batches."
+      <PageHeader title="Study Material" description={role === "PARENT" ? "Chapter-wise PDFs, videos, links and notes for your child's batches." : role === "STUDENT" ? "Chapter-wise PDFs, videos, links and notes for your batches." : "Chapter-wise PDFs, videos, links and notes."}
         action={canUpload ? <Button onClick={() => setCreateOpen(true)}><Plus /> Add material</Button> : undefined} />
       <div className="mb-4 flex flex-wrap items-center gap-3">
         <SearchInput value={search} onChange={setSearch} placeholder="Search material…" />
@@ -61,7 +61,7 @@ export default function MaterialsPage() {
       {materials.isLoading ? <LoadingCards />
       : materials.isError ? <ErrorState message={(materials.error as Error)?.message} onRetry={() => materials.refetch()} />
       : rows.length === 0 ? (
-        <EmptyState title="No study material yet" description="Teachers can upload PDFs or add video/link material chapter-wise."
+        <EmptyState title="No study material yet" description={canUpload ? "Upload PDFs or add video/link material chapter-wise." : "Study material will appear here when your teacher shares it."}
           action={canUpload ? <Button onClick={() => setCreateOpen(true)}><Plus /> Add material</Button> : undefined} />
       ) : (
         <div className="grid gap-5 md:grid-cols-2 xl:grid-cols-3">
@@ -177,7 +177,7 @@ function CreateMaterialDialog({ open, onOpenChange, batches }: {
                 options={(chapters.data ?? []).map((c) => ({ value: c.id, label: c.name }))} />
             </Field>
           </div>
-          <Field label="Upload file (PDF/image)" hint="Stored on Cloudinary when configured, otherwise on the API server.">
+          <Field label="Upload file (PDF/image)" hint="PDF or image, up to the size limit shown if the upload is rejected.">
             <label className="flex cursor-pointer items-center gap-3 rounded-lg border border-dashed px-4 py-3 text-sm hover:bg-secondary/50">
               <Upload className="h-5 w-5 text-primary" />
               <span>{file ? file.name : "Choose a file…"}</span>

@@ -13,10 +13,11 @@ import { Input } from "@/components/ui/input";
 import { api } from "@/lib/api";
 import { useApiMutation, useList } from "@/lib/hooks";
 import { useRole } from "@/lib/store";
+import { ALL_CHILDREN, ChildSwitcher, useParentChildren } from "@/components/child-switcher";
 import { fmtDate } from "@/lib/utils";
 
 interface Certificate {
-  id: string; certificateNo?: string | null; issuedAt?: string; createdAt?: string;
+  id: string; studentId?: string; certificateNo?: string | null; issuedAt?: string; createdAt?: string;
   student?: { name?: string; user?: { name: string } }; studentName?: string;
   course?: { name: string } | null; institute?: { name: string } | null;
 }
@@ -28,6 +29,9 @@ const certName = (c: Certificate) => c.student?.user?.name ?? c.student?.name ??
 export default function CertificatesPage() {
   const role = useRole();
   const canIssue = role === "OWNER" || role === "ADMIN" || role === "TEACHER";
+  const isParent = role === "PARENT";
+  const [childId, setChildId] = React.useState(ALL_CHILDREN);
+  const { children } = useParentChildren();
   const [issueOpen, setIssueOpen] = React.useState(false);
   const [verifyId, setVerifyId] = React.useState("");
   const [verified, setVerified] = React.useState<Certificate | null>(null);
@@ -58,7 +62,7 @@ export default function CertificatesPage() {
 
   return (
     <div>
-      <PageHeader title="Certificates" description={canIssue ? "Issue course-completion certificates and verify any certificate ID." : "Your course-completion certificates."}
+      <PageHeader title="Certificates" description={canIssue ? "Issue course-completion certificates and verify any certificate ID." : isParent ? "Your child's course-completion certificates." : "Your course-completion certificates."}
         action={canIssue ? <Button onClick={() => setIssueOpen(true)}><Plus /> Issue certificate</Button> : undefined} />
 
       <Card className="mb-6"><CardContent className="flex flex-wrap items-end gap-3 p-5">
@@ -77,15 +81,16 @@ export default function CertificatesPage() {
         ) : null}
       </CardContent></Card>
 
+      {isParent ? <div className="mb-4"><ChildSwitcher value={childId} onChange={setChildId} kids={children} /></div> : null}
       {list.isLoading ? <LoadingCards />
       : list.isError ? <ErrorState message={(list.error as Error)?.message} onRetry={() => list.refetch()} />
       : (list.data ?? []).length === 0 ? (
         <EmptyState title="No certificates yet"
-          description={canIssue ? "Issue a certificate when a student completes a course." : "Certificates appear here when your institute issues them."}
+          description={canIssue ? "Issue a certificate when a student completes a course." : isParent ? "Certificates appear here when the institute issues them for your child." : "Certificates appear here when your institute issues them."}
           action={canIssue ? <Button onClick={() => setIssueOpen(true)}><Plus /> Issue certificate</Button> : undefined} />
       ) : (
         <div className="grid gap-5 md:grid-cols-2 xl:grid-cols-3">
-          {(list.data ?? []).map((c) => (
+          {(list.data ?? []).filter((c) => !isParent || childId === ALL_CHILDREN || c.studentId === childId).map((c) => (
             <Card key={c.id} className="border-gold/50">
               <CardContent className="p-6 text-center">
                 <span className="mx-auto flex h-14 w-14 items-center justify-center rounded-full bg-accent text-accent-foreground">

@@ -50,7 +50,7 @@ export default function AnnouncementsPage() {
                   <div className="min-w-0 flex-1">
                     <div className="flex flex-wrap items-center gap-2">
                       <p className="font-semibold">{a.title}</p>
-                      <Badge variant="secondary">{a.audience === "BATCH" ? (a.batch?.name ?? "Batch") : titleCase(a.audience)}</Badge>
+                      <Badge variant="secondary">{a.audience === "BATCH" ? (a.batch?.name ?? "Batch") : a.audience === "ALL" ? "Everyone" : titleCase(a.audience)}</Badge>
                     </div>
                     <p className="mt-1.5 whitespace-pre-wrap text-sm text-muted-foreground">{a.body}</p>
                     <p className="mt-3 flex items-center gap-2 text-xs text-muted-foreground">
@@ -64,12 +64,12 @@ export default function AnnouncementsPage() {
           })}
         </div>
       )}
-      <CreateDialog open={createOpen} onOpenChange={setCreateOpen} batches={batches.data ?? []} />
+      <CreateDialog open={createOpen} onOpenChange={setCreateOpen} batches={batches.data ?? []} isTeacher={role === "TEACHER"} />
     </div>
   );
 }
 
-function CreateDialog({ open, onOpenChange, batches }: { open: boolean; onOpenChange: (o: boolean) => void; batches: Batch[] }) {
+function CreateDialog({ open, onOpenChange, batches, isTeacher }: { open: boolean; onOpenChange: (o: boolean) => void; batches: Batch[]; isTeacher: boolean }) {
   const [form, setForm] = React.useState({ title: "", body: "", audience: "ALL", batchId: "" });
   const create = useApiMutation(
     () => api("/announcements", {
@@ -95,7 +95,7 @@ function CreateDialog({ open, onOpenChange, batches }: { open: boolean; onOpenCh
           <Field label="Message"><Textarea value={form.body} onChange={(e) => setForm({ ...form, body: e.target.value })} rows={4} required /></Field>
           <Field label="Audience">
             <SelectField value={form.audience} onChange={(v) => setForm({ ...form, audience: v })}
-              options={["ALL", "STUDENTS", "PARENTS", "TEACHERS", "BATCH"].map((a) => ({ value: a, label: a === "ALL" ? "Everyone" : titleCase(a) }))} />
+              options={(isTeacher ? ["ALL", "STUDENTS", "BATCH"] : ["ALL", "STUDENTS", "PARENTS", "TEACHERS", "BATCH"]).map((a) => ({ value: a, label: a === "ALL" ? "Everyone" : a === "BATCH" ? "One batch" : titleCase(a) }))} />
           </Field>
           {form.audience === "BATCH" ? (
             <Field label="Batch">

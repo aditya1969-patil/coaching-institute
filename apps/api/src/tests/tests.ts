@@ -11,7 +11,7 @@ import {
 import { Role, TestStatus } from '@coaching/shared';
 import { PrismaService } from '../prisma/prisma.service';
 import { CurrentUser, RequestUser, Roles, Tenant, TenantContext } from '../common/decorators';
-import { enrolledBatchIds, visibleStudentIds } from '../common/scope';
+import { enrolledBatchIds, scopedBatchIds, visibleStudentIds } from '../common/scope';
 import { RealtimeService } from '../core/realtime.gateway';
 import { AuditService, NotificationsService } from '../core/notifications.service';
 
@@ -120,6 +120,28 @@ export class TestsService {
     return test;
   }
 
+  /**
+   * PR7 item 4: a teacher may only touch tests for their assigned batches
+   * (or tests they created). Everyone else's test reads as not found.
+   */
+  private async assertTeacherTest(t: TenantContext, user: RequestUser, test: any) {
+    if (t.role !== Role.TEACHER) return;
+    if (test.createdById === user.id) return;
+    const batchIds = (await scopedBatchIds(this.prisma, user, t)) ?? [];
+    if (!test.batchId || !batchIds.includes(test.batchId)) {
+      throw new NotFoundException('Test not found');
+    }
+  }
+
+  /** Teacher-created tests must target one of their own batches. */
+  private async assertTeacherBatch(t: TenantContext, user: RequestUser, batchId?: string | null) {
+    if (t.role !== Role.TEACHER) return;
+    const batchIds = (await scopedBatchIds(this.prisma, user, t)) ?? [];
+    if (!batchId || !batchIds.includes(batchId)) {
+      throw new ForbiddenException('Teachers can create tests only for their own batches');
+    }
+  }
+
   /** Marks/negative/schedule invariants shared by create + update (TEST-19/FORM-13). */
   private assertTestParams(dto: TestDto, existing?: any) {
     const marks = dto.marksPerQuestion ?? existing?.marksPerQuestion ?? 4;
@@ -147,8 +169,15 @@ export class TestsService {
     if (status !== undefined && !Object.values(TestStatus).includes(status as TestStatus)) {
       throw new BadRequestException(`status must be one of ${Object.values(TestStatus).join(', ')}`);
     }
+    // PR7 item 1: receptionists never see tests or marks — not even the
+    // list metadata (title/batch/attempt counts).
+    if (t.role === Role.RECEPTIONIST) throw new ForbiddenException('Receptionist cannot view tests');
     const where: any = { instituteId: t.instituteId };
-    if (t.role === Role.STUDENT || t.role === Role.PARENT) {
+    if (t.role === Role.TEACHER) {
+      const batchIds = (await scopedBatchIds(this.prisma, user, t)) ?? [];
+      where.OR = [{ batchId: { in: batchIds } }, { createdById: user.id }];
+      if (status) where.status = status;
+    } else if (t.role === Role.STUDENT || t.role === Role.PARENT) {
       const ids = (await visibleStudentIds(this.prisma, user, t)) ?? [];
       const batchIds = await enrolledBatchIds(this.prisma, t.instituteId, ids);
       // Students see published tests, plus closed ones (for result review).
@@ -258,6 +287,7 @@ export class TestsService {
     if (!dto.title) throw new BadRequestException('title is required');
     this.assertTestParams(dto);
     await this.assertOwnCourseBatch(t, dto);
+    await this.assertTeacherBatch(t, user, dto.batchId);
     const test = await this.prisma.test.create({
       data: {
         instituteId: t.instituteId, title: dto.title, description: dto.description,
@@ -276,7 +306,7 @@ export class TestsService {
     if (test.status === 'PUBLISHED') await this.notifyBatch(t, test);
     this.realtime.changed(t.instituteId, 'tests', 'created', test.id);
     await this.audit.log(t.instituteId, user.id, 'CREATE', 'test', test.id);
-    return this.get(t, test.id, true);
+    return this.get(t, test.id, true, user);
   }
 
   private async notifyBatch(t: TenantContext, test: any) {
@@ -288,7 +318,9 @@ export class TestsService {
       const members = await this.prisma.membership.findMany({ where: { instituteId: t.instituteId, role: 'STUDENT', status: 'ACTIVE' } });
       studentIds = members.map((m) => m.userId);
     }
-    await this.notifications.notify(studentIds, t.instituteId, 'New test published', test.title, '/app/tests', 'TEST');
+    // PR7 item 5: parents get the same test-published alert as students.
+    const parentIds = (await Promise.all(studentIds.map((id) => this.notifications.parentsOf(t.instituteId, id)))).flat();
+    await this.notifications.notify([...studentIds, ...parentIds], t.instituteId, 'New test published', test.title, '/app/tests', 'TEST');
   }
 
   async get(t: TenantContext, id: string, staffView = false, user?: RequestUser) {
@@ -301,6 +333,7 @@ export class TestsService {
       },
     });
     if (!test) throw new NotFoundException('Test not found');
+    if (staffView && user) await this.assertTeacherTest(t, user, test);
     if (!staffView) {
       // Students/parents may only open published/closed tests for their batch;
       // receptionists never need the question paper.
@@ -324,6 +357,8 @@ export class TestsService {
 
   async update(t: TenantContext, user: RequestUser, id: string, dto: TestDto) {
     const existing = await this.ownTest(t, id);
+    await this.assertTeacherTest(t, user, existing);
+    if (dto.batchId !== undefined) await this.assertTeacherBatch(t, user, dto.batchId);
     if (dto.title !== undefined && !dto.title) throw new BadRequestException('title must not be empty');
     this.assertTestParams(dto, existing);
     await this.assertOwnCourseBatch(t, dto);
@@ -370,11 +405,12 @@ export class TestsService {
     if (existing.status !== 'PUBLISHED' && test.status === 'PUBLISHED') await this.notifyBatch(t, test);
     this.realtime.changed(t.instituteId, 'tests', 'updated', id);
     await this.audit.log(t.instituteId, user.id, 'UPDATE', 'test', id);
-    return this.get(t, id, true);
+    return this.get(t, id, true, user);
   }
 
   async remove(t: TenantContext, user: RequestUser, id: string) {
     const existing = await this.ownTest(t, id);
+    await this.assertTeacherTest(t, user, existing);
     const attemptCount = await this.prisma.testAttempt.count({ where: { testId: id, instituteId: t.instituteId } });
     // TEST-15: only a DRAFT test with zero attempts may be deleted; results
     // are never silently cascade-deleted.
@@ -390,14 +426,15 @@ export class TestsService {
   }
 
   async addQuestions(t: TenantContext, user: RequestUser, id: string, dto: AddQuestionsDto) {
-    await this.ownTest(t, id);
+    const test = await this.ownTest(t, id);
+    await this.assertTeacherTest(t, user, test);
     const attemptCount = await this.prisma.testAttempt.count({ where: { testId: id, instituteId: t.instituteId } });
     if (attemptCount > 0) {
       throw new ConflictException('This test already has attempts; questions can no longer be changed.');
     }
     await this.attachQuestions(t, user, id, dto);
     this.realtime.changed(t.instituteId, 'tests', 'updated', id);
-    return this.get(t, id, true);
+    return this.get(t, id, true, user);
   }
 
   async start(t: TenantContext, user: RequestUser, id: string) {
@@ -513,13 +550,14 @@ export class TestsService {
       include: { test: true, answers: true, student: { select: { id: true, name: true } } },
     });
     if (!attempt) throw new NotFoundException('Attempt not found');
+    if (t.role === Role.RECEPTIONIST) throw new ForbiddenException('Receptionist cannot view test results');
     const visible = await visibleStudentIds(this.prisma, user, t);
     if (visible !== null && !visible.includes(attempt.studentId)) throw new NotFoundException('Attempt not found');
     if (!attempt.submittedAt) throw new BadRequestException('Attempt not submitted yet');
     // TEST-11: answer review (correct answers/explanations) stays hidden for
     // students/parents until the teacher CLOSES the test, so an early
     // finisher cannot leak answers to classmates still writing.
-    const isStaff = visible === null;
+    const isStaff = [Role.OWNER, Role.ADMIN, Role.TEACHER].includes(t.role);
     const reviewAvailable = isStaff || attempt.test.status === 'CLOSED';
     const tqs = await this.prisma.testQuestion.findMany({
       where: { testId: attempt.testId }, include: { question: true }, orderBy: { order: 'asc' },
@@ -542,8 +580,9 @@ export class TestsService {
     return { ...attempt, review, reviewAvailable, rank, percentile, totalAttempts };
   }
 
-  async results(t: TenantContext, id: string, limit?: string, offset?: string) {
+  async results(t: TenantContext, user: RequestUser, id: string, limit?: string, offset?: string) {
     const test = await this.ownTest(t, id);
+    await this.assertTeacherTest(t, user, test);
     const { take, skip } = page(limit, offset, 100);
     const [attempts, scoreRows] = await Promise.all([
       this.prisma.testAttempt.findMany({
@@ -570,6 +609,7 @@ export class TestsService {
 
   async offlineMarks(t: TenantContext, user: RequestUser, id: string, dto: OfflineMarksDto) {
     const test = await this.ownTest(t, id);
+    await this.assertTeacherTest(t, user, test);
     const member = await this.prisma.membership.findFirst({
       where: { instituteId: t.instituteId, userId: dto.studentId, role: 'STUDENT', status: 'ACTIVE' },
     });
@@ -616,12 +656,12 @@ export class TestsService {
 @Controller('tests')
 export class TestsController {
   constructor(private svc: TestsService) {}
-  @Get('available') available(@Tenant() t: TenantContext, @CurrentUser() u: RequestUser, @Query('limit') l?: string, @Query('offset') o?: string) { return this.svc.available(t, u, l, o); }
+  @Roles(Role.OWNER, Role.ADMIN, Role.TEACHER, Role.STUDENT, Role.PARENT) @Get('available') available(@Tenant() t: TenantContext, @CurrentUser() u: RequestUser, @Query('limit') l?: string, @Query('offset') o?: string) { return this.svc.available(t, u, l, o); }
   @Roles(Role.OWNER, Role.ADMIN, Role.TEACHER) @Get('questions')
   questions(@Tenant() t: TenantContext, @Query('subjectId') s?: string, @Query('chapterId') c?: string, @Query('limit') l?: string, @Query('offset') o?: string) { return this.svc.questions(t, s, c, l, o); }
   @Roles(Role.OWNER, Role.ADMIN, Role.TEACHER) @Post('questions')
   createQuestion(@Tenant() t: TenantContext, @CurrentUser() u: RequestUser, @Body() d: QuestionInput) { return this.svc.createQuestion(t, u, d); }
-  @Get() list(@Tenant() t: TenantContext, @CurrentUser() u: RequestUser, @Query('limit') l?: string, @Query('offset') o?: string, @Query('status') s?: string) { return this.svc.list(t, u, l, o, s); }
+  @Roles(Role.OWNER, Role.ADMIN, Role.TEACHER, Role.STUDENT, Role.PARENT) @Get() list(@Tenant() t: TenantContext, @CurrentUser() u: RequestUser, @Query('limit') l?: string, @Query('offset') o?: string, @Query('status') s?: string) { return this.svc.list(t, u, l, o, s); }
   @Roles(Role.OWNER, Role.ADMIN, Role.TEACHER) @Post() create(@Tenant() t: TenantContext, @CurrentUser() u: RequestUser, @Body() d: TestDto) { return this.svc.create(t, u, d); }
   @Get('attempts/:id/result') result(@Tenant() t: TenantContext, @CurrentUser() u: RequestUser, @Param('id') id: string) { return this.svc.result(t, u, id); }
   @Roles(Role.STUDENT) @Post('attempts/:id/submit') submit(@Tenant() t: TenantContext, @CurrentUser() u: RequestUser, @Param('id') id: string, @Body() d: SubmitDto) { return this.svc.submit(t, u, id, d); }
@@ -633,6 +673,6 @@ export class TestsController {
   @Roles(Role.OWNER, Role.ADMIN, Role.TEACHER) @Delete(':id') remove(@Tenant() t: TenantContext, @CurrentUser() u: RequestUser, @Param('id') id: string) { return this.svc.remove(t, u, id); }
   @Roles(Role.OWNER, Role.ADMIN, Role.TEACHER) @Post(':id/questions') addQ(@Tenant() t: TenantContext, @CurrentUser() u: RequestUser, @Param('id') id: string, @Body() d: AddQuestionsDto) { return this.svc.addQuestions(t, u, id, d); }
   @Roles(Role.STUDENT) @Post(':id/start') start(@Tenant() t: TenantContext, @CurrentUser() u: RequestUser, @Param('id') id: string) { return this.svc.start(t, u, id); }
-  @Roles(Role.OWNER, Role.ADMIN, Role.TEACHER) @Get(':id/results') results(@Tenant() t: TenantContext, @Param('id') id: string, @Query('limit') l?: string, @Query('offset') o?: string) { return this.svc.results(t, id, l, o); }
+  @Roles(Role.OWNER, Role.ADMIN, Role.TEACHER) @Get(':id/results') results(@Tenant() t: TenantContext, @CurrentUser() u: RequestUser, @Param('id') id: string, @Query('limit') l?: string, @Query('offset') o?: string) { return this.svc.results(t, u, id, l, o); }
   @Roles(Role.OWNER, Role.ADMIN, Role.TEACHER) @Post(':id/offline-marks') offline(@Tenant() t: TenantContext, @CurrentUser() u: RequestUser, @Param('id') id: string, @Body() d: OfflineMarksDto) { return this.svc.offlineMarks(t, u, id, d); }
 }

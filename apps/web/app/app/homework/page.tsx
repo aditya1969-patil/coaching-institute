@@ -13,15 +13,16 @@ import { Textarea } from "@/components/ui/textarea";
 import { api, asList } from "@/lib/api";
 import { useApiMutation, useList } from "@/lib/hooks";
 import { useRole } from "@/lib/store";
+import { ALL_CHILDREN, ChildSwitcher, useParentChildren } from "@/components/child-switcher";
 import { fmtDate, instituteCalendarDate } from "@/lib/utils";
 
 interface Submission {
-  id: string; text?: string | null; fileUrl?: string | null; marks?: number | null;
+  id: string; studentId?: string; text?: string | null; fileUrl?: string | null; marks?: number | null;
   feedback?: string | null; status?: string; student?: { name?: string; user?: { name: string } }; studentName?: string;
 }
 interface Homework {
   id: string; title: string; description?: string | null; dueDate?: string | null; dueAt?: string | null;
-  batch?: { name: string } | null;
+  batch?: { id?: string; name: string } | null; batchId?: string | null;
   submissions?: Submission[]; mySubmission?: Submission | null;
 }
 interface Batch { id: string; name: string }
@@ -30,6 +31,10 @@ export default function HomeworkPage() {
   const role = useRole();
   const isTeacher = role === "OWNER" || role === "ADMIN" || role === "TEACHER";
   const isStudent = role === "STUDENT";
+  const isParent = role === "PARENT";
+  const [childId, setChildId] = React.useState(ALL_CHILDREN);
+  const { children } = useParentChildren();
+  const childRows = useList<{ id: string; batches?: { id: string }[] }>(["students", "children"], "/students", isParent);
   const [createOpen, setCreateOpen] = React.useState(false);
   const [submitting, setSubmitting] = React.useState<Homework | null>(null);
   const [grading, setGrading] = React.useState<{ hw: Homework; sub: Submission } | null>(null);
@@ -39,17 +44,22 @@ export default function HomeworkPage() {
 
   return (
     <div>
-      <PageHeader title="Homework" description={isStudent ? "Submit your homework and see marks and feedback." : "Assign homework, review submissions and grade them."}
+      <PageHeader title="Homework" description={isStudent ? "Submit your homework and see marks and feedback." : isParent ? "Your child's homework, submissions, marks and teacher feedback." : "Assign homework, review submissions and grade them."}
         action={isTeacher ? <Button onClick={() => setCreateOpen(true)}><Plus /> Assign homework</Button> : undefined} />
+      {isParent ? <div className="mb-4"><ChildSwitcher value={childId} onChange={setChildId} kids={children} /></div> : null}
       {homework.isLoading ? <LoadingCards />
       : homework.isError ? <ErrorState message={(homework.error as Error)?.message} onRetry={() => homework.refetch()} />
       : (homework.data ?? []).length === 0 ? (
         <EmptyState title="No homework yet"
-          description={isStudent ? "Your teacher has not assigned homework yet." : "Assign the first homework to a batch."}
+          description={isStudent ? "Your teacher has not assigned homework yet." : isParent ? "No homework has been assigned to your child's batch yet." : "Assign the first homework to a batch."}
           action={isTeacher ? <Button onClick={() => setCreateOpen(true)}><Plus /> Assign homework</Button> : undefined} />
       ) : (
         <div className="grid gap-5 lg:grid-cols-2">
-          {(homework.data ?? []).map((hw) => {
+          {(homework.data ?? []).filter((hw) => {
+            if (!isParent || childId === ALL_CHILDREN) return true;
+            const batchIds = (childRows.data ?? []).find((c) => c.id === childId)?.batches?.map((b) => b.id) ?? [];
+            return !hw.batchId || batchIds.includes(hw.batchId) || (hw.submissions ?? []).some((s) => s.studentId === childId);
+          }).map((hw) => {
             const subs = asList<Submission>(hw.submissions ?? []);
             const mine = hw.mySubmission ?? subs[0];
             const due = hw.dueAt ?? hw.dueDate;
@@ -109,9 +119,9 @@ export default function HomeworkPage() {
                     )
                   ) : null}
                   {role === "PARENT" ? (
-                    subs.length === 0 ? <p className="text-muted-foreground">Not submitted yet.</p> : (
+                    subs.filter((s) => childId === ALL_CHILDREN || s.studentId === childId).length === 0 ? <p className="text-muted-foreground">Not submitted yet.</p> : (
                       <ul className="divide-y">
-                        {subs.map((sub) => (
+                        {subs.filter((s) => childId === ALL_CHILDREN || s.studentId === childId).map((sub) => (
                           <li key={sub.id} className="py-2.5">
                             <div className="flex items-center justify-between gap-3">
                               <p className="font-medium">{sub.studentName ?? sub.student?.name ?? "Your child"}</p>

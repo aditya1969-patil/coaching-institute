@@ -30,12 +30,12 @@ export default function CoursesPage() {
 
   return (
     <div>
-      <PageHeader title="Courses" description="JEE, NEET and Foundation courses with subjects and chapters."
+      <PageHeader title="Courses" description={role === "STUDENT" ? "Your course, subjects and chapters." : role === "PARENT" ? "Your child's course, subjects and chapters." : "Courses with subjects and chapters."}
         action={canWrite ? <Button onClick={() => setCourseDialog("new")}><Plus /> New course</Button> : undefined} />
       {courses.isLoading ? <LoadingCards />
       : courses.isError ? <ErrorState message={(courses.error as Error)?.message} onRetry={() => courses.refetch()} />
       : (courses.data ?? []).length === 0 ? (
-        <EmptyState title="No courses yet" description="Create your first course, then add subjects and chapters."
+        <EmptyState title="No courses yet" description={canWrite ? "Create your first course, then add subjects and chapters." : "Your course will appear here once you are enrolled in a batch."}
           action={canWrite ? <Button onClick={() => setCourseDialog("new")}><Plus /> New course</Button> : undefined} />
       ) : (
         <div className="grid gap-5 lg:grid-cols-2">
@@ -89,7 +89,7 @@ function CourseDialog({ course, onClose }: { course: Course | null; onClose: () 
       const body = {
         name: form.name, description: form.description || undefined,
         fee: form.fee ? Number(form.fee) : undefined,
-        duration: form.durationMonths ? `${Number(form.durationMonths)} months` : undefined,
+        duration: form.durationMonths ? `${Number(form.durationMonths)} month${Number(form.durationMonths) === 1 ? "" : "s"}` : undefined,
       };
       return course ? api(`/courses/${course.id}`, { method: "PATCH", body }) : api("/courses", { body });
     },

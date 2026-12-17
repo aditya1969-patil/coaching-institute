@@ -15,11 +15,12 @@ import { Textarea } from "@/components/ui/textarea";
 import { api } from "@/lib/api";
 import { useApiMutation, useList } from "@/lib/hooks";
 import { useRole } from "@/lib/store";
+import { ALL_CHILDREN, ChildSwitcher, useParentChildren } from "@/components/child-switcher";
 import { fmtDateTime } from "@/lib/utils";
 
 interface Test {
   id: string; title: string; description?: string | null; subject?: { name: string } | null;
-  batch?: { name: string } | null; durationMinutes?: number; totalMarks?: number;
+  batch?: { id?: string; name: string } | null; batchId?: string | null; durationMinutes?: number; totalMarks?: number;
   negativeMarking?: number; negativeMarksPerQuestion?: number; scheduledAt?: string | null; startsAt?: string | null; endsAt?: string | null; status?: string;
   questionCount?: number; _count?: { questions?: number }; reviewAvailable?: boolean;
 }
@@ -33,7 +34,12 @@ export default function TestsPage() {
   const role = useRole();
   const isTeacher = role === "OWNER" || role === "ADMIN" || role === "TEACHER";
   const isStudent = role === "STUDENT";
+  const isParent = role === "PARENT";
   const [createOpen, setCreateOpen] = React.useState(false);
+  const [childId, setChildId] = React.useState(ALL_CHILDREN);
+  const { children } = useParentChildren();
+  // Child -> batch ids, for the parent child switcher filter.
+  const childRows = useList<{ id: string; batches?: { id: string }[] }>(["students", "children"], "/students", isParent);
 
   const tests = useList<Test>(["tests"], isStudent ? "/tests/available" : "/tests");
   // Closing releases answer review to students (reviewAvailable) and stops
@@ -50,18 +56,23 @@ export default function TestsPage() {
     <div>
       <PageHeader
         title="Tests"
-        description={isStudent ? "Timed tests with negative marking, ranks and answer review." : "Create tests from the question bank or inline questions. Results include rank and percentile."}
+        description={isStudent ? "Timed tests with negative marking, ranks and answer review." : isParent ? "Your child's tests — schedule, marks and answer review after the test closes." : "Create tests from the question bank or inline questions. Results include rank and percentile."}
         action={isTeacher ? <Button onClick={() => setCreateOpen(true)}><Plus /> Create test</Button> : undefined}
       />
+      {isParent ? <div className="mb-4"><ChildSwitcher value={childId} onChange={setChildId} kids={children} /></div> : null}
       {tests.isLoading ? <LoadingCards />
       : tests.isError ? <ErrorState message={(tests.error as Error)?.message} onRetry={() => tests.refetch()} />
       : (tests.data ?? []).length === 0 ? (
         <EmptyState title="No tests yet"
-          description={isStudent ? "Your teacher has not published a test for your batch yet." : "Create a test with inline questions or pick from the question bank."}
+          description={isStudent ? "Your teacher has not published a test for your batch yet." : isParent ? "No test has been published for your child's batch yet." : "Create a test with inline questions or pick from the question bank."}
           action={isTeacher ? <Button onClick={() => setCreateOpen(true)}><Plus /> Create test</Button> : undefined} />
       ) : (
         <div className="grid gap-5 md:grid-cols-2 xl:grid-cols-3">
-          {(tests.data ?? []).map((t) => (
+          {(tests.data ?? []).filter((t) => {
+            if (!isParent || childId === ALL_CHILDREN) return true;
+            const batchIds = (childRows.data ?? []).find((c) => c.id === childId)?.batches?.map((b) => b.id) ?? [];
+            return !t.batchId || batchIds.includes(t.batchId);
+          }).map((t) => (
             <Card key={t.id} className="transition-shadow hover:shadow-md">
               <CardHeader>
                 <div className="flex items-start justify-between gap-3">
@@ -89,7 +100,7 @@ export default function TestsPage() {
                 <div className="flex gap-2">
                   <Button className="flex-1" variant={isStudent ? "gold" : "default"} asChild>
                     <Link href={`/app/tests/${t.id}`}>
-                      {isStudent ? <><Play /> Open test</> : <><Trophy /> Results &amp; manage</>}
+                      {isStudent ? <><Play /> Open test</> : isParent ? <><Trophy /> View test</> : <><Trophy /> Results &amp; manage</>}
                     </Link>
                   </Button>
                   {isTeacher && t.status === "PUBLISHED" ? (

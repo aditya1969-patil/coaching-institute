@@ -201,6 +201,8 @@ export default function AttendancePage() {
 }
 
 function MyAttendance() {
+  const role = useRole();
+  const isParent = role === "PARENT";
   const summary = useOne<Record<string, unknown>>(["attendance", "summary", "mine"], "/attendance/summary");
   const rows = asList<Record<string, unknown>>(summary.data?.records ?? []);
   const children = asList<Record<string, unknown>>(summary.data?.children ?? []);
@@ -208,7 +210,10 @@ function MyAttendance() {
   const multiChild = children.length > 1;
   return (
     <div>
-      <PageHeader title="My attendance" description="Your attendance summary for this institute." />
+      <PageHeader
+        title={isParent ? "Your child's attendance" : "My attendance"}
+        description={isParent ? "Attendance summary for your child at this institute." : "Your attendance summary for this institute."}
+      />
       {multiChild ? (
         <div className="mb-6 grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
           {children.map((c, i) => (
@@ -224,7 +229,7 @@ function MyAttendance() {
       )}
       {summary.isLoading ? <LoadingRows />
       : summary.isError ? <ErrorState message={(summary.error as Error)?.message} onRetry={() => summary.refetch()} />
-      : rows.length === 0 ? <EmptyState title="No attendance records yet" description="Attendance appears here once your teacher marks the batch." />
+      : rows.length === 0 ? <EmptyState title="No attendance records yet" description={isParent ? "Attendance appears here once the teacher marks your child's batch." : "Attendance appears here once your teacher marks the batch."} />
       : (
         <Card><CardContent className="p-5">
           <ul className="divide-y">

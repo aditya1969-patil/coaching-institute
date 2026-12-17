@@ -157,7 +157,7 @@ function InviteDialog({ open, onOpenChange, grantableRoles }: { open: boolean; o
       <DialogContent>
         <DialogHeader>
           <DialogTitle>Invite member</DialogTitle>
-          <DialogDescription>Creates their login with a temporary password sent by email (shown in the API terminal locally).</DialogDescription>
+          <DialogDescription>Creates their login and emails them a temporary password to sign in and change.</DialogDescription>
         </DialogHeader>
         <form method="post" className="space-y-4" onSubmit={(e) => {
           e.preventDefault();

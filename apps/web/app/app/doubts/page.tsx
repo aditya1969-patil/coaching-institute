@@ -15,11 +15,12 @@ import { Textarea } from "@/components/ui/textarea";
 import { api, asList } from "@/lib/api";
 import { useApiMutation, useList } from "@/lib/hooks";
 import { useRole } from "@/lib/store";
+import { ALL_CHILDREN, ChildSwitcher, useParentChildren } from "@/components/child-switcher";
 import { fmtDateTime, initials, titleCase } from "@/lib/utils";
 
 interface Reply { id: string; body?: string; text?: string; createdAt: string; author?: { name: string } | null; user?: { name: string } | null }
 interface Doubt {
-  id: string; title?: string; question?: string; body?: string; status: string; createdAt: string;
+  id: string; studentId?: string; title?: string; question?: string; body?: string; status: string; createdAt: string;
   subject?: { name: string } | null; student?: { name?: string; user?: { name: string } } | null;
   askedBy?: { name: string } | null; replies?: Reply[];
 }
@@ -29,6 +30,9 @@ export default function DoubtsPage() {
   const role = useRole();
   const canReply = role === "OWNER" || role === "ADMIN" || role === "TEACHER";
   const canAsk = role === "STUDENT" || role === "PARENT";
+  const isParent = role === "PARENT";
+  const [childId, setChildId] = React.useState(ALL_CHILDREN);
+  const { children } = useParentChildren();
   const [status, setStatus] = React.useState("ALL");
   const [askOpen, setAskOpen] = React.useState(false);
   const [replyText, setReplyText] = React.useState<Record<string, string>>({});
@@ -47,21 +51,24 @@ export default function DoubtsPage() {
 
   return (
     <div>
-      <PageHeader title="Doubt Desk" description={canReply ? "Answer student doubts and mark them resolved." : "Ask your teachers — answers appear here and in notifications."}
+      <PageHeader title="Doubt Desk" description={canReply ? "Answer student doubts and mark them resolved." : isParent ? "Ask a doubt on behalf of your child — teacher answers appear here and in notifications." : "Ask your teachers — answers appear here and in notifications."}
         action={canAsk ? <Button onClick={() => setAskOpen(true)}><Plus /> Ask a doubt</Button> : undefined} />
-      <div className="mb-4 w-52">
+      <div className="mb-4 flex flex-wrap gap-3">
+      <div className="w-52">
         <SelectField value={status} onChange={setStatus} placeholder="All doubts"
           options={[{ value: "ALL", label: "All doubts" }, ...["OPEN", "ANSWERED", "RESOLVED"].map((s) => ({ value: s, label: titleCase(s) }))]} />
+      </div>
+      {isParent ? <ChildSwitcher value={childId} onChange={setChildId} kids={children} /> : null}
       </div>
 
       {doubts.isLoading ? <LoadingRows />
       : doubts.isError ? <ErrorState message={(doubts.error as Error)?.message} onRetry={() => doubts.refetch()} />
       : (doubts.data ?? []).length === 0 ? (
-        <EmptyState title="No doubts here" description={canAsk ? "Stuck on a concept? Ask your first doubt." : "Student doubts will appear here."}
+        <EmptyState title="No doubts here" description={isParent ? "Ask a doubt for your child and the teacher's answer will appear here." : canAsk ? "Stuck on a concept? Ask your first doubt." : "Student doubts will appear here."}
           action={canAsk ? <Button onClick={() => setAskOpen(true)}><Plus /> Ask a doubt</Button> : undefined} />
       ) : (
         <div className="space-y-4">
-          {(doubts.data ?? []).map((d) => {
+          {(doubts.data ?? []).filter((d) => !isParent || childId === ALL_CHILDREN || d.studentId === childId).map((d) => {
             const asker = d.student?.user?.name ?? d.student?.name ?? d.askedBy?.name ?? "Student";
             const replies = asList<Reply>(d.replies ?? []);
             return (
@@ -121,15 +128,15 @@ export default function DoubtsPage() {
         </div>
       )}
 
-      <AskDialog open={askOpen} onOpenChange={setAskOpen} subjects={subjects.data ?? []} />
+      <AskDialog open={askOpen} onOpenChange={setAskOpen} subjects={subjects.data ?? []} kids={isParent ? children : []} />
     </div>
   );
 }
 
-function AskDialog({ open, onOpenChange, subjects }: { open: boolean; onOpenChange: (o: boolean) => void; subjects: Subject[] }) {
-  const [form, setForm] = React.useState({ title: "", body: "", subjectId: "" });
+function AskDialog({ open, onOpenChange, subjects, kids }: { open: boolean; onOpenChange: (o: boolean) => void; subjects: Subject[]; kids: { childId: string; childName: string | null }[] }) {
+  const [form, setForm] = React.useState({ title: "", body: "", subjectId: "", studentId: "" });
   const ask = useApiMutation(
-    () => api("/doubts", { body: { title: form.title, body: form.body || undefined, subjectId: form.subjectId || undefined } }),
+    () => api("/doubts", { body: { title: form.title, body: form.body || undefined, subjectId: form.subjectId || undefined, studentId: form.studentId || undefined } }),
     { invalidate: [["doubts"]], success: "Doubt posted — your teacher has been notified", onSuccess: () => onOpenChange(false) },
   );
   return (
@@ -138,10 +145,17 @@ function AskDialog({ open, onOpenChange, subjects }: { open: boolean; onOpenChan
         <DialogHeader><DialogTitle>Ask a doubt</DialogTitle></DialogHeader>
         <form method="post" className="space-y-4" onSubmit={(e) => {
           e.preventDefault();
-          if (form.title.trim().length < 5) return toast.error("Describe your doubt in a few words");
+          if (kids.length > 0 && !form.studentId) return toast.error("Select which child this doubt is for");
+          if (form.title.trim().length < 5) return toast.error("Describe the doubt in a few words");
           ask.mutate(undefined as never);
         }}>
-          <Field label="Your doubt"><Input value={form.title} onChange={(e) => setForm({ ...form, title: e.target.value })} placeholder="e.g. Why is torque zero about the centre of mass here?" required /></Field>
+          {kids.length > 0 ? (
+            <Field label="For which child?">
+              <SelectField value={form.studentId} onChange={(v) => setForm({ ...form, studentId: v })} placeholder="Select child"
+                options={kids.map((c) => ({ value: c.childId, label: c.childName ?? "Child" }))} />
+            </Field>
+          ) : null}
+          <Field label={kids.length > 0 ? "The doubt" : "Your doubt"}><Input value={form.title} onChange={(e) => setForm({ ...form, title: e.target.value })} placeholder="e.g. Why is torque zero about the centre of mass here?" required /></Field>
           <Field label="Subject">
             <SelectField value={form.subjectId} onChange={(v) => setForm({ ...form, subjectId: v })} placeholder="Select subject"
               options={subjects.map((s) => ({ value: s.id, label: s.name }))} />

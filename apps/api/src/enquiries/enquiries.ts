@@ -21,6 +21,7 @@ import { RealtimeService } from '../core/realtime.gateway';
 import { AuditService, NotificationsService } from '../core/notifications.service';
 import { randomToken } from '../common/helpers';
 import { feeVisibleStudentIds } from '../fees/fees';
+import { visibleStudentIds } from '../common/scope';
 
 const MAX_FEE_INR = 1_000_000;
 const PHONE_RE = /^\+?[0-9][0-9\s-]{5,18}[0-9]$/;
@@ -566,6 +567,11 @@ export class EnquiriesService {
     }
     const visible = await feeVisibleStudentIds(this.prisma, user, t);
     let studentIds: string[] | undefined = visible ?? undefined;
+    // PR7 item 4: teacher list = own-batch students only (feeVisible treats
+    // every staff role as unrestricted, which leaked all students+contacts).
+    if (t.role === Role.TEACHER) {
+      studentIds = (await visibleStudentIds(this.prisma, user, t)) ?? [];
+    }
     if (batchId) {
       const enr = await this.prisma.enrollment.findMany({ where: { batchId, instituteId: t.instituteId } });
       const inBatch = enr.map((e) => e.studentId);
@@ -580,7 +586,9 @@ export class EnquiriesService {
           ? { user: { OR: [{ name: { contains: term, mode: 'insensitive' } }, { email: { contains: term, mode: 'insensitive' } }, { phone: { contains: term } }] } }
           : {}),
       },
-      include: { user: true },
+      // PR7 item 9: select only displayed user fields (include:{user:true}
+      // loaded passwordHash/tokenVersion for up to 500 rows per cold load).
+      include: { user: { select: { id: true, name: true, email: true, phone: true, avatarUrl: true } } },
       orderBy: { createdAt: 'asc' },
       take, skip,
     });
@@ -590,7 +598,13 @@ export class EnquiriesService {
         where: { instituteId: t.instituteId, studentId: { in: ids } },
         include: { batch: { select: { id: true, name: true, courseId: true, course: { select: { id: true, name: true } } } } },
       }),
-      this.prisma.feeInstallment.findMany({ where: { instituteId: t.instituteId, studentId: { in: ids } } }),
+      // Only the fields the summary math needs, not full installment rows.
+      t.role === Role.TEACHER
+        ? Promise.resolve([] as any[])
+        : this.prisma.feeInstallment.findMany({
+            where: { instituteId: t.instituteId, studentId: { in: ids } },
+            select: { studentId: true, amount: true, paidAmount: true, status: true, dueDate: true },
+          }),
       this.prisma.parentChild.findMany({ where: { instituteId: t.instituteId, childId: { in: ids } } }),
     ]);
     const parentUsers = parentLinks.length
@@ -626,13 +640,16 @@ export class EnquiriesService {
         parentLinkStatus: primaryParent?.linkStatus ?? null,
         parents,
         batches: myEnrollments.map((e) => e.batch),
-        feeTotal: fees.reduce((s, f) => s + f.amount, 0),
-        feePaid: fees.reduce((s, f) => s + f.paidAmount, 0),
-        // feeDue kept as the total remaining balance (incl. future
-        // installments); feeOutstanding is due + overdue only.
-        feeDue: feeSummary.totalRemaining,
-        feeOutstanding: feeSummary.outstanding,
-        feeTotalRemaining: feeSummary.totalRemaining,
+        // Teachers never see fee figures (fees API already excludes them).
+        ...(t.role === Role.TEACHER ? {} : {
+          feeTotal: fees.reduce((s, f) => s + f.amount, 0),
+          feePaid: fees.reduce((s, f) => s + f.paidAmount, 0),
+          // feeDue kept as the total remaining balance (incl. future
+          // installments); feeOutstanding is due + overdue only.
+          feeDue: feeSummary.totalRemaining,
+          feeOutstanding: feeSummary.outstanding,
+          feeTotalRemaining: feeSummary.totalRemaining,
+        }),
       };
     });
   }
@@ -640,6 +657,10 @@ export class EnquiriesService {
   async studentDetail(t: TenantContext, user: RequestUser, id: string) {
     const visible = await feeVisibleStudentIds(this.prisma, user, t);
     if (visible !== null && !visible.includes(id)) throw new NotFoundException('Student not found');
+    if (t.role === Role.TEACHER) {
+      const own = (await visibleStudentIds(this.prisma, user, t)) ?? [];
+      if (!own.includes(id)) throw new NotFoundException('Student not found');
+    }
     const member = await this.prisma.membership.findFirst({
       where: { instituteId: t.instituteId, userId: id, role: 'STUDENT' }, include: { user: true },
     });
@@ -668,14 +689,16 @@ export class EnquiriesService {
       parentPhone: primaryParent?.phone ?? null,
       parentLinkStatus: primaryParent?.linkStatus ?? null,
       batches: enrollments.map((e) => e.batch),
-      installments: installments.map((f) => ({
-        ...f, balance: installmentBalance(f), status: deriveInstallmentStatus(f),
-      })),
-      feeTotal: installments.reduce((s, f) => s + f.amount, 0),
-      feePaid: installments.reduce((s, f) => s + f.paidAmount, 0),
-      feeDue: summarizeInstallments(installments).totalRemaining,
-      feeOutstanding: summarizeInstallments(installments).outstanding,
-      feeTotalRemaining: summarizeInstallments(installments).totalRemaining,
+      ...(t.role === Role.TEACHER ? {} : {
+        installments: installments.map((f) => ({
+          ...f, balance: installmentBalance(f), status: deriveInstallmentStatus(f),
+        })),
+        feeTotal: installments.reduce((s, f) => s + f.amount, 0),
+        feePaid: installments.reduce((s, f) => s + f.paidAmount, 0),
+        feeDue: summarizeInstallments(installments).totalRemaining,
+        feeOutstanding: summarizeInstallments(installments).outstanding,
+        feeTotalRemaining: summarizeInstallments(installments).totalRemaining,
+      }),
       parents: parentRows,
       attendance: {
         total: attendance.length,

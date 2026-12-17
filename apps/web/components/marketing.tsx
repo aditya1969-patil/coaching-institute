@@ -31,7 +31,6 @@ export function MarketingFooter() {
           <p className="mb-3 font-semibold text-white">Support</p>
           <ul className="space-y-2 text-sm text-indigo-300">
             <li>Mon–Sat, 10am–7pm IST</li>
-            <li>support@apexlearn.example</li>
           </ul>
         </div>
       </div>

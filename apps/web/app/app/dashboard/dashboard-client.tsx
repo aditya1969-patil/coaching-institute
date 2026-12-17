@@ -16,7 +16,8 @@ import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { api, asList } from "@/lib/api";
 import { useActiveMembership, useAuth } from "@/lib/store";
-import { fmtDate, fmtDateTime, inr, INSTITUTE_TIME_ZONE, titleCase } from "@/lib/utils";
+import { fmtDate, fmtDateTime, greetingName, inr, INSTITUTE_TIME_ZONE, roomLabel, titleCase } from "@/lib/utils";
+import { useParentChildren } from "@/components/child-switcher";
 
 type Rec = Record<string, unknown>;
 const num = (v: unknown) => (typeof v === "number" ? v : Number(v ?? 0) || 0);
@@ -101,7 +102,7 @@ export function DashboardClient({
   const availableTests = useQuery({
     queryKey: ["tests", "available", instituteId],
     queryFn: async () => asList<Rec>(await api("/tests/available")),
-    enabled: role === "STUDENT", retry: false,
+    enabled: isStudentOrParent, retry: false,
     initialData: initialData.availableTests, initialDataUpdatedAt: fetchedAt,
   });
   const notifications = useQuery({
@@ -111,6 +112,7 @@ export function DashboardClient({
     initialData: initialData.notifications, initialDataUpdatedAt: fetchedAt,
   });
 
+  const { children } = useParentChildren();
   const o = overview.data ?? {};
   const collections = asList<Rec>(o.collectionsByMonth ?? o.monthlyCollections ?? []);
   const collectionChart = collections.map((c) => ({
@@ -132,8 +134,8 @@ export function DashboardClient({
   return (
     <div>
       <PageHeader
-        title={`Namaste, ${(user?.name ?? fallbackUserName)?.split(" ")[0] ?? "there"}`}
-        description={`${membership?.institute?.name ?? fallbackInstituteName ?? "Your institute"} · ${role ? titleCase(role) : "Super Admin"} workspace · ${new Date().toLocaleDateString("en-IN", { weekday: "long", day: "numeric", month: "long", timeZone: INSTITUTE_TIME_ZONE })}`}
+        title={`Namaste, ${greetingName(user?.name ?? fallbackUserName)}`}
+        description={`${membership?.institute?.name ?? fallbackInstituteName ?? "Your institute"} · ${role ? titleCase(role) : "Super Admin"} workspace${role === "PARENT" && children.length ? ` · ${children.map((c) => c.childName ?? "Child").join(" & ")}` : ""} · ${new Date().toLocaleDateString("en-IN", { weekday: "long", day: "numeric", month: "long", timeZone: INSTITUTE_TIME_ZONE })}`}
         action={
           isAdmin || isReception ? (
             <>
@@ -144,6 +146,8 @@ export function DashboardClient({
             <Button asChild><Link href="/app/attendance"><CalendarCheck /> Mark attendance</Link></Button>
           ) : role === "STUDENT" ? (
             <Button asChild><Link href="/app/tests"><FileQuestion /> My tests</Link></Button>
+          ) : role === "PARENT" ? (
+            <Button asChild><Link href="/app/tests"><FileQuestion /> Child&apos;s tests</Link></Button>
           ) : undefined
         }
       />
@@ -182,7 +186,7 @@ export function DashboardClient({
             <>
               <StatCard label="Classes today" value={(today.data ?? []).length} icon={<CalendarDays />} />
               <StatCard label="Fees due" value={inr(duesTotal)} icon={<Wallet />} sub={`${(dues.data ?? []).length} instalments`} />
-              <StatCard label="Tests available" value={role === "STUDENT" ? (availableTests.data ?? []).length : "—"} icon={<FileQuestion />} />
+              <StatCard label={role === "PARENT" ? "Child's tests" : "Tests available"} value={(availableTests.data ?? []).length} icon={<FileQuestion />} />
               <StatCard label="Unread alerts" value={(notifications.data ?? []).filter((n) => !n.isRead && !n.readAt).length} icon={<Bell />} />
             </>
           ) : null}
@@ -216,7 +220,7 @@ export function DashboardClient({
                       <p className="text-sm font-semibold">{str((t.subject as Rec)?.name ?? t.subjectName) || "Class"}</p>
                       <p className="text-xs text-muted-foreground">
                         {str((t.batch as Rec)?.name ?? t.batchName)} · {str((t.teacher as Rec)?.name ?? t.teacherName)}
-                        {t.room ? ` · ${/^room\b/i.test(str(t.room)) ? str(t.room) : `Room ${str(t.room)}`}` : ""}
+                        {t.room ? ` · ${roomLabel(str(t.room))}` : ""}
                       </p>
                     </div>
                     <Badge variant="secondary">{str(t.startTime)}–{str(t.endTime)}</Badge>

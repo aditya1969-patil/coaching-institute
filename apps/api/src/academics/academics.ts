@@ -10,7 +10,7 @@ import {
 import { BatchMode, Role } from '@coaching/shared';
 import { PrismaService } from '../prisma/prisma.service';
 import { CurrentUser, RequestUser, Roles, Tenant, TenantContext } from '../common/decorators';
-import { visibleStudentIds } from '../common/scope';
+import { scopedBatchIds, visibleStudentIds } from '../common/scope';
 import { overlaps } from '../common/helpers';
 import { RealtimeService } from '../core/realtime.gateway';
 import { AuditService } from '../core/notifications.service';
@@ -110,10 +110,34 @@ export class AcademicsService {
     }
   }
 
+  /**
+   * Course ids in the caller's scope (PR7 items 2/4): null = unrestricted
+   * staff; teacher = courses of assigned batches; student/parent = courses
+   * of enrolled batches (self / children).
+   */
+  private async scopedCourseIds(t: TenantContext, user: RequestUser): Promise<string[] | null> {
+    const batchIds = await scopedBatchIds(this.prisma, user, t);
+    if (batchIds === null) return null;
+    if (!batchIds.length) return [];
+    const rows = await this.prisma.batch.findMany({
+      where: { instituteId: t.instituteId, id: { in: batchIds } },
+      select: { courseId: true },
+    });
+    return [...new Set(rows.map((r) => r.courseId))];
+  }
+
+  private async assertCourseInScope(t: TenantContext, user: RequestUser, courseId: string) {
+    const courseIds = await this.scopedCourseIds(t, user);
+    if (courseIds && !courseIds.includes(courseId)) {
+      throw new NotFoundException('Course not found');
+    }
+  }
+
   // Courses
-  courses(t: TenantContext, limit?: string, offset?: string) {
+  async courses(t: TenantContext, user: RequestUser, limit?: string, offset?: string) {
+    const courseIds = await this.scopedCourseIds(t, user);
     return this.prisma.course.findMany({
-      where: { instituteId: t.instituteId },
+      where: { instituteId: t.instituteId, ...(courseIds ? { id: { in: courseIds } } : {}) },
       include: { subjects: true, _count: { select: { batches: true } } },
       orderBy: { createdAt: 'asc' },
       ...page(limit, offset),
@@ -137,8 +161,14 @@ export class AcademicsService {
     this.changed(t, 'courses', 'created', c.id, u);
     return c;
   }
-  getCourse(t: TenantContext, id: string) {
-    return this.own('course', t, id, { subjects: { include: { chapters: true } }, batches: true });
+  async getCourse(t: TenantContext, user: RequestUser, id: string) {
+    const courseIds = await this.scopedCourseIds(t, user);
+    if (courseIds && !courseIds.includes(id)) throw new NotFoundException('Course not found');
+    const batchIds = await scopedBatchIds(this.prisma, user, t);
+    return this.own('course', t, id, {
+      subjects: { include: { chapters: true } },
+      batches: batchIds ? { where: { id: { in: batchIds } } } : true,
+    });
   }
   async updateCourse(t: TenantContext, u: RequestUser, id: string, dto: Partial<CourseDto>) {
     const existing = await this.own('course', t, id);
@@ -183,9 +213,14 @@ export class AcademicsService {
   }
 
   // Subjects
-  subjects(t: TenantContext, courseId?: string, limit?: string, offset?: string) {
+  async subjects(t: TenantContext, user: RequestUser, courseId?: string, limit?: string, offset?: string) {
+    const courseIds = await this.scopedCourseIds(t, user);
     return this.prisma.subject.findMany({
-      where: { instituteId: t.instituteId, ...(courseId ? { courseId } : {}) },
+      where: {
+        instituteId: t.instituteId,
+        ...(courseId ? { courseId } : {}),
+        ...(courseIds ? { courseId: { in: courseId ? courseIds.filter((c) => c === courseId) : courseIds } } : {}),
+      },
       include: { chapters: { orderBy: { order: 'asc' } }, course: { select: { id: true, name: true } } },
       orderBy: { createdAt: 'asc' },
       ...page(limit, offset),
@@ -194,12 +229,15 @@ export class AcademicsService {
   async createSubject(t: TenantContext, u: RequestUser, dto: SubjectDto) {
     if (!dto.name || !dto.courseId) throw new BadRequestException('name and courseId are required');
     await this.own('course', t, dto.courseId);
+    await this.assertCourseInScope(t, u, dto.courseId);
     const s = await this.prisma.subject.create({ data: { instituteId: t.instituteId, name: dto.name, courseId: dto.courseId } });
     this.changed(t, 'subjects', 'created', s.id, u);
     return s;
   }
   async updateSubject(t: TenantContext, u: RequestUser, id: string, dto: Partial<SubjectDto>) {
-    await this.own('subject', t, id);
+    const existing = await this.own('subject', t, id);
+    await this.assertCourseInScope(t, u, existing.courseId);
+    if (dto.courseId) await this.assertCourseInScope(t, u, dto.courseId);
     if (dto.name !== undefined && !dto.name) throw new BadRequestException('name must not be empty');
     if (dto.courseId) await this.own('course', t, dto.courseId);
     const s = await this.prisma.subject.update({ where: { id }, data: dto });
@@ -218,9 +256,14 @@ export class AcademicsService {
   }
 
   // Chapters
-  chapters(t: TenantContext, subjectId?: string, limit?: string, offset?: string) {
+  async chapters(t: TenantContext, user: RequestUser, subjectId?: string, limit?: string, offset?: string) {
+    const courseIds = await this.scopedCourseIds(t, user);
     return this.prisma.chapter.findMany({
-      where: { instituteId: t.instituteId, ...(subjectId ? { subjectId } : {}) },
+      where: {
+        instituteId: t.instituteId,
+        ...(subjectId ? { subjectId } : {}),
+        ...(courseIds ? { subject: { courseId: { in: courseIds } } } : {}),
+      },
       include: { subject: { select: { id: true, name: true } }, _count: { select: { materials: true } } },
       orderBy: [{ subjectId: 'asc' }, { order: 'asc' }],
       ...page(limit, offset),
@@ -228,13 +271,15 @@ export class AcademicsService {
   }
   async createChapter(t: TenantContext, u: RequestUser, dto: ChapterDto) {
     if (!dto.title || !dto.subjectId) throw new BadRequestException('title and subjectId are required');
-    await this.own('subject', t, dto.subjectId);
+    const subject = await this.own('subject', t, dto.subjectId);
+    await this.assertCourseInScope(t, u, subject.courseId);
     const c = await this.prisma.chapter.create({ data: { instituteId: t.instituteId, title: dto.title, subjectId: dto.subjectId, order: dto.order } });
     this.changed(t, 'chapters', 'created', c.id, u);
     return c;
   }
   async updateChapter(t: TenantContext, u: RequestUser, id: string, dto: Partial<ChapterDto>) {
-    await this.own('chapter', t, id);
+    const existing = await this.own('chapter', t, id, { subject: { select: { courseId: true } } });
+    await this.assertCourseInScope(t, u, existing.subject.courseId);
     if (dto.title !== undefined && !dto.title) throw new BadRequestException('title must not be empty');
     // Cross-tenant move guard: the new subject must belong to this institute.
     if (dto.subjectId) await this.own('subject', t, dto.subjectId);
@@ -293,9 +338,10 @@ export class AcademicsService {
   }
 
   // Batches
-  async batches(t: TenantContext, limit?: string, offset?: string) {
+  async batches(t: TenantContext, user: RequestUser, limit?: string, offset?: string) {
+    const batchIds = await scopedBatchIds(this.prisma, user, t);
     const rows = await this.prisma.batch.findMany({
-      where: { instituteId: t.instituteId },
+      where: { instituteId: t.instituteId, ...(batchIds ? { id: { in: batchIds } } : {}) },
       include: { course: { select: { id: true, name: true } }, _count: { select: { enrollments: true } } },
       orderBy: { createdAt: 'asc' },
       ...page(limit, offset),
@@ -329,6 +375,10 @@ export class AcademicsService {
   }
   async getBatch(t: TenantContext, user: RequestUser, id: string) {
     const b = await this.own('batch', t, id, { course: true, enrollments: true });
+    if (t.role === Role.TEACHER) {
+      const batchIds = (await scopedBatchIds(this.prisma, user, t)) ?? [];
+      if (!batchIds.includes(id)) throw new NotFoundException('Batch not found');
+    }
     if (!STAFF_ROLES.includes(t.role)) {
       // Students/parents: only batches they (or their child) are enrolled in,
       // and never the raw enrollment roster.
@@ -397,6 +447,10 @@ export class AcademicsService {
 
   async batchStudents(t: TenantContext, user: RequestUser, batchId: string, limit?: string, offset?: string) {
     await this.own('batch', t, batchId);
+    if (t.role === Role.TEACHER) {
+      const batchIds = (await scopedBatchIds(this.prisma, user, t)) ?? [];
+      if (!batchIds.includes(batchId)) throw new NotFoundException('Batch not found');
+    }
     const isStaff = STAFF_ROLES.includes(t.role);
     if (!isStaff) {
       // PRIV-02: a student/parent may only see classmates of a batch they
@@ -455,23 +509,23 @@ export class AcademicsService {
 @Controller()
 export class AcademicsController {
   constructor(private svc: AcademicsService) {}
-  @Get('courses') courses(@Tenant() t: TenantContext, @Query('limit') l?: string, @Query('offset') o?: string) { return this.svc.courses(t, l, o); }
+  @Get('courses') courses(@Tenant() t: TenantContext, @CurrentUser() u: RequestUser, @Query('limit') l?: string, @Query('offset') o?: string) { return this.svc.courses(t, u, l, o); }
   @Roles(Role.OWNER, Role.ADMIN) @Post('courses') createCourse(@Tenant() t: TenantContext, @CurrentUser() u: RequestUser, @Body() d: CourseDto) { return this.svc.createCourse(t, u, d); }
-  @Get('courses/:id') getCourse(@Tenant() t: TenantContext, @Param('id') id: string) { return this.svc.getCourse(t, id); }
+  @Get('courses/:id') getCourse(@Tenant() t: TenantContext, @CurrentUser() u: RequestUser, @Param('id') id: string) { return this.svc.getCourse(t, u, id); }
   @Roles(Role.OWNER, Role.ADMIN) @Patch('courses/:id') updateCourse(@Tenant() t: TenantContext, @CurrentUser() u: RequestUser, @Param('id') id: string, @Body() d: CourseDto) { return this.svc.updateCourse(t, u, id, d); }
   @Roles(Role.OWNER, Role.ADMIN) @Delete('courses/:id') deleteCourse(@Tenant() t: TenantContext, @CurrentUser() u: RequestUser, @Param('id') id: string) { return this.svc.deleteCourse(t, u, id); }
 
-  @Get('subjects') subjects(@Tenant() t: TenantContext, @Query('courseId') c?: string, @Query('limit') l?: string, @Query('offset') o?: string) { return this.svc.subjects(t, c, l, o); }
+  @Get('subjects') subjects(@Tenant() t: TenantContext, @CurrentUser() u: RequestUser, @Query('courseId') c?: string, @Query('limit') l?: string, @Query('offset') o?: string) { return this.svc.subjects(t, u, c, l, o); }
   @Roles(Role.OWNER, Role.ADMIN, Role.TEACHER) @Post('subjects') createSubject(@Tenant() t: TenantContext, @CurrentUser() u: RequestUser, @Body() d: SubjectDto) { return this.svc.createSubject(t, u, d); }
   @Roles(Role.OWNER, Role.ADMIN, Role.TEACHER) @Patch('subjects/:id') updateSubject(@Tenant() t: TenantContext, @CurrentUser() u: RequestUser, @Param('id') id: string, @Body() d: SubjectDto) { return this.svc.updateSubject(t, u, id, d); }
   @Roles(Role.OWNER, Role.ADMIN) @Delete('subjects/:id') deleteSubject(@Tenant() t: TenantContext, @CurrentUser() u: RequestUser, @Param('id') id: string) { return this.svc.deleteSubject(t, u, id); }
 
-  @Get('chapters') chapters(@Tenant() t: TenantContext, @Query('subjectId') s?: string, @Query('limit') l?: string, @Query('offset') o?: string) { return this.svc.chapters(t, s, l, o); }
+  @Get('chapters') chapters(@Tenant() t: TenantContext, @CurrentUser() u: RequestUser, @Query('subjectId') s?: string, @Query('limit') l?: string, @Query('offset') o?: string) { return this.svc.chapters(t, u, s, l, o); }
   @Roles(Role.OWNER, Role.ADMIN, Role.TEACHER) @Post('chapters') createChapter(@Tenant() t: TenantContext, @CurrentUser() u: RequestUser, @Body() d: ChapterDto) { return this.svc.createChapter(t, u, d); }
   @Roles(Role.OWNER, Role.ADMIN, Role.TEACHER) @Patch('chapters/:id') updateChapter(@Tenant() t: TenantContext, @CurrentUser() u: RequestUser, @Param('id') id: string, @Body() d: ChapterDto) { return this.svc.updateChapter(t, u, id, d); }
   @Roles(Role.OWNER, Role.ADMIN) @Delete('chapters/:id') deleteChapter(@Tenant() t: TenantContext, @CurrentUser() u: RequestUser, @Param('id') id: string) { return this.svc.deleteChapter(t, u, id); }
 
-  @Get('batches') batches(@Tenant() t: TenantContext, @Query('limit') l?: string, @Query('offset') o?: string) { return this.svc.batches(t, l, o); }
+  @Get('batches') batches(@Tenant() t: TenantContext, @CurrentUser() u: RequestUser, @Query('limit') l?: string, @Query('offset') o?: string) { return this.svc.batches(t, u, l, o); }
   @Roles(Role.OWNER, Role.ADMIN) @Post('batches') createBatch(@Tenant() t: TenantContext, @CurrentUser() u: RequestUser, @Body() d: BatchDto) { return this.svc.createBatch(t, u, d); }
   @Get('batches/:id') getBatch(@Tenant() t: TenantContext, @CurrentUser() u: RequestUser, @Param('id') id: string) { return this.svc.getBatch(t, u, id); }
   @Roles(Role.OWNER, Role.ADMIN) @Patch('batches/:id') updateBatch(@Tenant() t: TenantContext, @CurrentUser() u: RequestUser, @Param('id') id: string, @Body() d: BatchDto) { return this.svc.updateBatch(t, u, id, d); }

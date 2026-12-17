@@ -20,6 +20,47 @@ export async function visibleStudentIds(
     });
     return links.map((l) => l.childId);
   }
+  if (tenant.role === Role.TEACHER) {
+    // PR7 item 4: a teacher sees only students enrolled in their own
+    // batches (batch teacher or timetable teacher), not the whole institute.
+    const batchIds = await teacherBatchIds(prisma, tenant.instituteId, user.id);
+    if (!batchIds.length) return [];
+    const rows = await prisma.enrollment.findMany({
+      where: { instituteId: tenant.instituteId, batchId: { in: batchIds } },
+      select: { studentId: true },
+    });
+    return [...new Set(rows.map((r) => r.studentId))];
+  }
+  return null;
+}
+
+/**
+ * Batches a teacher is assigned to: Batch.teacherId (the class teacher)
+ * plus any batch where they take a timetable slot (subject teacher).
+ */
+export async function teacherBatchIds(prisma: PrismaService, instituteId: string, userId: string) {
+  const [own, slots] = await Promise.all([
+    prisma.batch.findMany({ where: { instituteId, teacherId: userId }, select: { id: true } }),
+    prisma.timetableEntry.findMany({ where: { instituteId, teacherId: userId }, select: { batchId: true } }),
+  ]);
+  return [...new Set([...own.map((b) => b.id), ...slots.map((s) => s.batchId)])];
+}
+
+/**
+ * Batch ids the caller is scoped to, or null for unrestricted staff
+ * (Owner/Admin/Receptionist/Super Admin). Teacher = assigned batches;
+ * Student/Parent = enrolled batches (self / ACTIVE-linked children).
+ */
+export async function scopedBatchIds(
+  prisma: PrismaService,
+  user: RequestUser,
+  tenant: TenantContext,
+): Promise<string[] | null> {
+  if (tenant.role === Role.TEACHER) return teacherBatchIds(prisma, tenant.instituteId, user.id);
+  if (tenant.role === Role.STUDENT || tenant.role === Role.PARENT) {
+    const ids = (await visibleStudentIds(prisma, user, tenant)) ?? [];
+    return enrolledBatchIds(prisma, tenant.instituteId, ids);
+  }
   return null;
 }
 

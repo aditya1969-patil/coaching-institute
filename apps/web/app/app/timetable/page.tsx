@@ -12,7 +12,7 @@ import { Input } from "@/components/ui/input";
 import { api, ApiError } from "@/lib/api";
 import { useApiMutation, useList } from "@/lib/hooks";
 import { useRole } from "@/lib/store";
-import { cn, DAYS, DAYS_SHORT, instituteDayOfWeek } from "@/lib/utils";
+import { cn, DAYS, DAYS_SHORT, instituteDayOfWeek, roomLabel } from "@/lib/utils";
 
 interface Slot {
   id: string; batchId: string; subjectId: string; teacherId?: string | null; room?: string | null;
@@ -26,16 +26,20 @@ interface Member { id: string; userId?: string; user?: { id: string; name: strin
 export default function TimetablePage() {
   const role = useRole();
   const canWrite = role === "OWNER" || role === "ADMIN";
-  const [batchFilter, setBatchFilter] = React.useState("ALL");
+  const [batchFilter, setBatchFilter] = React.useState<string | null>(null);
   const [createOpen, setCreateOpen] = React.useState(false);
   const [deleting, setDeleting] = React.useState<Slot | null>(null);
   const todayIdx = instituteDayOfWeek();
 
-  const slots = useList<Slot>(
-    ["timetable", batchFilter],
-    batchFilter === "ALL" ? "/timetable" : `/timetable?batchId=${batchFilter}`,
-  );
   const batches = useList<Batch>(["batches"], "/batches");
+  // PR7 item 7: scoped roles (teacher/student/parent) default to their own
+  // first batch instead of "All batches". Backend already scopes the list.
+  const scopedRole = role === "TEACHER" || role === "STUDENT" || role === "PARENT";
+  const effectiveFilter = batchFilter ?? (scopedRole ? (batches.data?.[0]?.id ?? "ALL") : "ALL");
+  const slots = useList<Slot>(
+    ["timetable", effectiveFilter],
+    effectiveFilter === "ALL" ? "/timetable" : `/timetable?batchId=${effectiveFilter}`,
+  );
   const subjects = useList<Subject>(["subjects", "all"], "/subjects");
   const teachers = useList<Member>(["members", "TEACHER"], "/members?role=TEACHER", canWrite);
 
@@ -49,17 +53,17 @@ export default function TimetablePage() {
 
   return (
     <div>
-      <PageHeader title="Timetable" description="Weekly schedule. Teacher, room and batch clashes are blocked automatically."
+      <PageHeader title="Timetable" description={role === "PARENT" ? "Your child's weekly class schedule." : role === "STUDENT" ? "Your weekly class schedule." : "Weekly schedule. Teacher, room and batch clashes are blocked automatically."}
         action={canWrite ? <Button onClick={() => setCreateOpen(true)}><Plus /> Add slot</Button> : undefined} />
       <div className="mb-4 w-64">
-        <SelectField value={batchFilter} onChange={setBatchFilter} placeholder="All batches"
-          options={[{ value: "ALL", label: "All batches" }, ...(batches.data ?? []).map((b) => ({ value: b.id, label: b.name }))]} />
+        <SelectField value={effectiveFilter} onChange={setBatchFilter} placeholder={scopedRole ? "All my batches" : "All batches"}
+          options={[{ value: "ALL", label: scopedRole ? "All my batches" : "All batches" }, ...(batches.data ?? []).map((b) => ({ value: b.id, label: b.name }))]} />
       </div>
 
       {slots.isLoading ? <LoadingRows />
       : slots.isError ? <ErrorState message={(slots.error as Error)?.message} onRetry={() => slots.refetch()} />
       : (slots.data ?? []).length === 0 ? (
-        <EmptyState title="No timetable slots" description="Add weekly slots for each batch; clashes will be rejected with a clear message."
+        <EmptyState title="No timetable slots" description={canWrite ? "Add weekly slots for each batch; clashes will be rejected with a clear message." : "No classes are scheduled for this batch yet."}
           action={canWrite ? <Button onClick={() => setCreateOpen(true)}><Plus /> Add slot</Button> : undefined} />
       ) : (
         <div className="grid gap-4 md:grid-cols-2 xl:grid-cols-4 2xl:grid-cols-7">
@@ -74,7 +78,7 @@ export default function TimetablePage() {
                   <div key={s.id} className="group rounded-lg border-l-4 border-primary bg-secondary/60 p-2.5">
                     <p className="text-sm font-semibold leading-tight">{s.subject?.name ?? s.batch?.name ?? "Class"}</p>
                     <p className="mt-0.5 text-xs text-muted-foreground">{s.batch?.name ?? ""}</p>
-                    <p className="text-xs text-muted-foreground">{s.startTime}–{s.endTime}{s.room ? ` · ${/^room\b/i.test(s.room) ? s.room : `Room ${s.room}`}` : ""}</p>
+                    <p className="text-xs text-muted-foreground">{s.startTime}–{s.endTime}{s.room ? ` · ${roomLabel(s.room)}` : ""}</p>
                     {(s.teacher?.name ?? s.teacherName) ? <p className="text-xs text-muted-foreground">{s.teacher?.name ?? s.teacherName}</p> : null}
                     {canWrite ? (
                       <Button size="sm" variant="ghost" className="mt-1 h-7 px-2 text-destructive" onClick={() => setDeleting(s)}>
@@ -90,7 +94,7 @@ export default function TimetablePage() {
       )}
 
       <p className="mt-4 flex items-center gap-2 text-xs text-muted-foreground">
-        <CalendarDays className="h-4 w-4" /> Receptionists and teachers can view the timetable; only Owner/Admin can change it.
+        <CalendarDays className="h-4 w-4" /> {canWrite ? "Only Owner/Admin can change the timetable." : "This timetable is set by your institute. Contact the office if a class time looks wrong."}
       </p>
 
       <CreateSlotDialog open={createOpen} onOpenChange={setCreateOpen}

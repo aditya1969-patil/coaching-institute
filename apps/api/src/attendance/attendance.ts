@@ -10,7 +10,7 @@ import {
 import { attendancePercentage, AttendanceStatus, instituteDayStart, Role } from '@coaching/shared';
 import { PrismaService } from '../prisma/prisma.service';
 import { CurrentUser, RequestUser, Roles, Tenant, TenantContext } from '../common/decorators';
-import { assertStudentVisible, visibleStudentIds } from '../common/scope';
+import { assertStudentVisible, scopedBatchIds, visibleStudentIds } from '../common/scope';
 import { RealtimeService } from '../core/realtime.gateway';
 import { AuditService, NotificationsService } from '../core/notifications.service';
 
@@ -116,10 +116,10 @@ export class AttendanceService {
     }
     this.realtime.changed(t.instituteId, 'attendance', 'updated', session.id);
     await this.audit.log(t.instituteId, user.id, 'MARK', 'attendance', session.id, { batchId: dto.batchId, count: dto.records.length });
-    return this.list(t, dto.batchId, dto.date);
+    return this.list(t, user, dto.batchId, dto.date);
   }
 
-  async list(t: TenantContext, batchId?: string, date?: string, limit?: string, offset?: string, status?: string) {
+  async list(t: TenantContext, user: RequestUser, batchId?: string, date?: string, limit?: string, offset?: string, status?: string) {
     if (status !== undefined && !Object.values(AttendanceStatus).includes(status as AttendanceStatus)) {
       throw new BadRequestException(`status must be one of ${Object.values(AttendanceStatus).join(', ')}`);
     }
@@ -128,10 +128,13 @@ export class AttendanceService {
       dateFilter = dayStart(date);
       if (Number.isNaN(dateFilter.getTime())) throw new BadRequestException('Invalid date');
     }
+    // PR7 item 4: teacher sessions only for assigned batches.
+    const scope = await scopedBatchIds(this.prisma, user, t);
+    if (scope && batchId && !scope.includes(batchId)) return [];
     const sessions = await this.prisma.attendanceSession.findMany({
       where: {
         instituteId: t.instituteId,
-        ...(batchId ? { batchId } : {}),
+        ...(batchId ? { batchId } : scope ? { batchId: { in: scope } } : {}),
         ...(dateFilter ? { date: dateFilter } : {}),
         ...(status ? { records: { some: { status: status as any } } } : {}),
       },
@@ -181,7 +184,7 @@ export class AttendanceService {
   async summary(t: TenantContext, user: RequestUser, limit?: string, offset?: string) {
     // Student/parent: only their own (or their children's) attendance.
     const visible = await visibleStudentIds(this.prisma, user, t);
-    if (visible !== null) {
+    if (visible !== null && (t.role === Role.STUDENT || t.role === Role.PARENT)) {
       const [grouped, records, users] = await Promise.all([
         this.prisma.attendanceRecord.groupBy({
           by: ['studentId', 'status'],
@@ -232,8 +235,12 @@ export class AttendanceService {
     }
     // Staff summary aggregated in the DB (PERF-03 class): no loading every
     // attendance record into memory.
+    const scope = await scopedBatchIds(this.prisma, user, t);
     const [batches, byBatchStatus, byStudentStatus] = await Promise.all([
-      this.prisma.batch.findMany({ where: { instituteId: t.instituteId }, select: { id: true, name: true } }),
+      this.prisma.batch.findMany({
+        where: { instituteId: t.instituteId, ...(scope ? { id: { in: scope } } : {}) },
+        select: { id: true, name: true },
+      }),
       this.prisma.$queryRaw<{ batchId: string; status: string; count: bigint }[]>`
         SELECT s."batchId" AS "batchId", r."status"::text AS "status", COUNT(*) AS "count"
         FROM "AttendanceRecord" r
@@ -250,6 +257,7 @@ export class AttendanceService {
     let totalAll = 0;
     let presentAll = 0;
     for (const row of byBatchStatus) {
+      if (scope && !scope.includes(row.batchId)) continue;
       const n = Number(row.count);
       const cur = batchAgg.get(row.batchId) ?? { total: 0, present: 0 };
       cur.total += n;
@@ -267,6 +275,7 @@ export class AttendanceService {
     });
     const byStudent = new Map<string, { total: number; present: number }>();
     for (const g of byStudentStatus) {
+      if (visible !== null && !visible.includes(g.studentId)) continue;
       const cur = byStudent.get(g.studentId) ?? { total: 0, present: 0 };
       cur.total += g._count;
       if (g.status !== 'ABSENT') cur.present += g._count;
@@ -307,7 +316,7 @@ export class AttendanceController {
   @Get('summary') summary(@Tenant() t: TenantContext, @CurrentUser() u: RequestUser, @Query('limit') l?: string, @Query('offset') o?: string) { return this.svc.summary(t, u, l, o); }
   @Get('student/:id') student(@Tenant() t: TenantContext, @CurrentUser() u: RequestUser, @Param('id') id: string, @Query('limit') l?: string, @Query('offset') o?: string) { return this.svc.student(t, u, id, l, o); }
   @Roles(Role.OWNER, Role.ADMIN, Role.TEACHER, Role.RECEPTIONIST) @Get()
-  list(@Tenant() t: TenantContext, @Query('batchId') b?: string, @Query('date') d?: string, @Query('limit') l?: string, @Query('offset') o?: string, @Query('status') s?: string) {
-    return this.svc.list(t, b, d, l, o, s);
+  list(@Tenant() t: TenantContext, @CurrentUser() u: RequestUser, @Query('batchId') b?: string, @Query('date') d?: string, @Query('limit') l?: string, @Query('offset') o?: string, @Query('status') s?: string) {
+    return this.svc.list(t, u, b, d, l, o, s);
   }
 }

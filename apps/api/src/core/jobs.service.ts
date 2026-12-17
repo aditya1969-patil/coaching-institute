@@ -1,6 +1,6 @@
 import { Injectable, Logger } from '@nestjs/common';
 import { Cron, CronExpression } from '@nestjs/schedule';
-import { installmentBalance, isInstallmentOverdue } from '@coaching/shared';
+import { instituteCalendarDate, installmentBalance, isInstallmentOverdue } from '@coaching/shared';
 import { PrismaService } from '../prisma/prisma.service';
 import { NotificationsService } from './notifications.service';
 import { MailService } from './mail.service';
@@ -25,7 +25,11 @@ export class JobsService {
     }
   }
 
-  @Cron(CronExpression.EVERY_DAY_AT_9AM)
+  // Hourly, not daily-9AM: on a free-tier host that sleeps, a single daily
+  // cron instant is routinely missed, so students/parents got no fee-due
+  // notifications at all (PR7 item 5). The per-day dedupe below keeps it to
+  // one reminder per installment per institute day.
+  @Cron(CronExpression.EVERY_HOUR)
   async feeReminders() {
     try {
       const soon = new Date(Date.now() + 3 * 24 * 3600 * 1000);
@@ -41,11 +45,20 @@ export class JobsService {
           await this.prisma.feeInstallment.update({ where: { id: inst.id }, data: { status: 'OVERDUE' } });
         }
         const parents = await this.notifications.parentsOf(inst.instituteId, inst.studentId);
+        const body = `₹${installmentBalance(inst)} due by ${inst.dueDate.toDateString()}`;
+        const already = await this.prisma.notification.findFirst({
+          where: {
+            userId: inst.studentId, instituteId: inst.instituteId, type: 'FEE', body,
+            createdAt: { gte: new Date(`${instituteCalendarDate()}T00:00:00+05:30`) },
+          },
+          select: { id: true },
+        });
+        if (already) continue;
         await this.notifications.notify(
           [inst.studentId, ...parents],
           inst.instituteId,
           'Fee payment due',
-          `₹${installmentBalance(inst)} due by ${inst.dueDate.toDateString()}`,
+          body,
           '/app/fees',
           'FEE',
         );

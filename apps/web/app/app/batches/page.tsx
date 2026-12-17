@@ -15,7 +15,7 @@ import { Input } from "@/components/ui/input";
 import { api } from "@/lib/api";
 import { deleteWithUndo, useApiMutation, useList } from "@/lib/hooks";
 import { useRole } from "@/lib/store";
-import { DAYS_SHORT, initials, titleCase } from "@/lib/utils";
+import { DAYS_SHORT, initials, roomLabel, titleCase } from "@/lib/utils";
 
 interface Batch {
   id: string; name: string; courseId: string; course?: { name: string }; teacherId?: string | null;
@@ -67,7 +67,7 @@ export default function BatchesPage() {
                 <CardContent className="space-y-3 text-sm">
                   <div className="flex flex-wrap gap-1.5">
                     {b.mode ? <Badge variant="secondary">{titleCase(b.mode)}</Badge> : null}
-                    {b.room ? <Badge variant="outline">Room {b.room}</Badge> : null}
+                    {b.room ? <Badge variant="outline">{roomLabel(b.room)}</Badge> : null}
                     {count !== undefined ? <Badge variant="outline"><Users className="mr-1 h-3 w-3" /> {count}{b.capacity ? ` / ${b.capacity}` : ""}</Badge> : null}
                   </div>
                   {(b.days ?? []).length > 0 ? (

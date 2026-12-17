@@ -9,7 +9,7 @@ import { instituteDayOfWeek, Role } from '@coaching/shared';
 import { PrismaService } from '../prisma/prisma.service';
 import { CurrentUser, RequestUser, Roles, Tenant, TenantContext } from '../common/decorators';
 import { overlaps } from '../common/helpers';
-import { enrolledBatchIds, visibleStudentIds } from '../common/scope';
+import { enrolledBatchIds, scopedBatchIds, visibleStudentIds } from '../common/scope';
 import { RealtimeService } from '../core/realtime.gateway';
 import { AuditService } from '../core/notifications.service';
 
@@ -44,10 +44,22 @@ export class TimetableService {
     private audit: AuditService,
   ) {}
 
-  async list(t: TenantContext, batchId?: string, teacherId?: string, limit?: string, offset?: string, dayOfWeek?: number, extraWhere?: any) {
+  async list(t: TenantContext, batchId?: string, teacherId?: string, limit?: string, offset?: string, dayOfWeek?: number, extraWhere?: any, user?: RequestUser) {
+    // PR7 items 4/7: the weekly list is scoped like today() — teacher own
+    // batches, student/parent enrolled batches. today() passes extraWhere
+    // itself, so only scope when a user is given without extraWhere.
+    let scopeWhere: any = {};
+    if (user && !extraWhere) {
+      const scope = await scopedBatchIds(this.prisma, user, t);
+      if (scope) {
+        if (batchId && !scope.includes(batchId)) return [];
+        scopeWhere = batchId ? {} : { batchId: { in: scope } };
+      }
+    }
     const rows = await this.prisma.timetableEntry.findMany({
       where: {
         instituteId: t.instituteId,
+        ...scopeWhere,
         ...(batchId ? { batchId } : {}),
         ...(teacherId ? { teacherId } : {}),
         ...(dayOfWeek !== undefined ? { dayOfWeek } : {}),
@@ -216,7 +228,7 @@ export class TimetableService {
 export class TimetableController {
   constructor(private svc: TimetableService) {}
   @Get('today') today(@Tenant() t: TenantContext, @CurrentUser() u: RequestUser) { return this.svc.today(t, u); }
-  @Get() list(@Tenant() t: TenantContext, @Query('batchId') b?: string, @Query('teacherId') te?: string, @Query('limit') l?: string, @Query('offset') o?: string) { return this.svc.list(t, b, te, l, o); }
+  @Get() list(@Tenant() t: TenantContext, @CurrentUser() u: RequestUser, @Query('batchId') b?: string, @Query('teacherId') te?: string, @Query('limit') l?: string, @Query('offset') o?: string) { return this.svc.list(t, b, te, l, o, undefined, undefined, u); }
   @Roles(Role.OWNER, Role.ADMIN) @Post() create(@Tenant() t: TenantContext, @CurrentUser() u: RequestUser, @Body() d: TimetableDto) { return this.svc.create(t, u, d); }
   @Roles(Role.OWNER, Role.ADMIN) @Patch(':id') update(@Tenant() t: TenantContext, @CurrentUser() u: RequestUser, @Param('id') id: string, @Body() d: TimetableDto) { return this.svc.update(t, u, id, d); }
   @Roles(Role.OWNER, Role.ADMIN) @Delete(':id') remove(@Tenant() t: TenantContext, @CurrentUser() u: RequestUser, @Param('id') id: string) { return this.svc.remove(t, u, id); }

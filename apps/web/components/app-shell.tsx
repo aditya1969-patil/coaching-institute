@@ -28,6 +28,9 @@ import type { Membership, Role, User } from "@/lib/types";
 interface NavItem { href: string; label: string; icon: React.ElementType; roles: Role[] | "ALL" | "SUPER" }
 const ADMIN: Role[] = ["OWNER", "ADMIN"];
 const STAFF: Role[] = ["OWNER", "ADMIN", "RECEPTIONIST", "TEACHER"];
+// PR7: academics without the receptionist (tests/materials/homework/doubts/
+// certificates are not front-desk work; backend enforces the same).
+const ACADEMICS: Role[] = ["OWNER", "ADMIN", "TEACHER", "STUDENT", "PARENT"];
 const NAV: { section: string; items: NavItem[] }[] = [
   { section: "Overview", items: [
     { href: "/app/dashboard", label: "Dashboard", icon: LayoutDashboard, roles: "ALL" },
@@ -41,15 +44,15 @@ const NAV: { section: string; items: NavItem[] }[] = [
     { href: "/app/members", label: "Members & Staff", icon: Users, roles: ADMIN },
   ]},
   { section: "Academics", items: [
-    { href: "/app/courses", label: "Courses", icon: BookOpen, roles: STAFF },
+    { href: "/app/courses", label: "Courses", icon: BookOpen, roles: "ALL" },
     { href: "/app/batches", label: "Batches", icon: Layers, roles: STAFF },
     { href: "/app/timetable", label: "Timetable", icon: CalendarDays, roles: "ALL" },
     { href: "/app/attendance", label: "Attendance", icon: CalendarCheck, roles: "ALL" },
-    { href: "/app/tests", label: "Tests", icon: FileQuestion, roles: "ALL" },
-    { href: "/app/materials", label: "Study Material", icon: NotebookPen, roles: "ALL" },
-    { href: "/app/homework", label: "Homework", icon: ClipboardList, roles: ["OWNER", "ADMIN", "TEACHER", "STUDENT", "PARENT"] },
-    { href: "/app/doubts", label: "Doubt Desk", icon: HelpCircle, roles: ["OWNER", "ADMIN", "TEACHER", "STUDENT", "PARENT"] },
-    { href: "/app/certificates", label: "Certificates", icon: Award, roles: ["OWNER", "ADMIN", "TEACHER", "STUDENT", "PARENT"] },
+    { href: "/app/tests", label: "Tests", icon: FileQuestion, roles: ACADEMICS },
+    { href: "/app/materials", label: "Study Material", icon: NotebookPen, roles: ACADEMICS },
+    { href: "/app/homework", label: "Homework", icon: ClipboardList, roles: ACADEMICS },
+    { href: "/app/doubts", label: "Doubt Desk", icon: HelpCircle, roles: ACADEMICS },
+    { href: "/app/certificates", label: "Certificates", icon: Award, roles: ACADEMICS },
   ]},
   { section: "Finance & Admin", items: [
     { href: "/app/fees", label: "Fees", icon: Wallet, roles: ["OWNER", "ADMIN", "RECEPTIONIST", "STUDENT", "PARENT"] },

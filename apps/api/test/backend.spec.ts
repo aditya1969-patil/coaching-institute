@@ -7,9 +7,9 @@ import { describe, expect, it, vi } from 'vitest';
 import { ForbiddenException, NotFoundException, UnauthorizedException } from '@nestjs/common';
 import { attendancePercentage, deriveInstallmentStatus, feeDayStart, instituteCalendarDate, instituteDayOfWeek, Role, summarizeInstallments } from '@coaching/shared';
 import { TenantGuard, RolesGuard } from '../src/common/guards';
-import { assertPlanCap } from '../src/common/scope';
+import { assertPlanCap, scopedBatchIds, visibleStudentIds } from '../src/common/scope';
 import { TimetableService } from '../src/timetable/timetable';
-import { gradeAnswers, rankAndPercentile } from '../src/tests/tests';
+import { gradeAnswers, rankAndPercentile, TestsService } from '../src/tests/tests';
 import { BillingService, FeesService, verifyRazorpaySignature } from '../src/fees/fees';
 import { sniffUpload } from '../src/operations/operations';
 import { secretProblem } from '../src/common/env';
@@ -917,7 +917,12 @@ describe('certificate course/name resolution (PR6 item 3)', () => {
 describe('homework due date + submitter name (PR6 item 4)', () => {
   function hwSvc() {
     const prisma: any = {
-      batch: { findFirst: vi.fn().mockResolvedValue({ id: 'b1' }) },
+      batch: {
+        findFirst: vi.fn().mockResolvedValue({ id: 'b1' }),
+        // PR7 teacher scoping: b1 is the teacher's own batch.
+        findMany: vi.fn().mockResolvedValue([{ id: 'b1' }]),
+      },
+      timetableEntry: { findMany: vi.fn().mockResolvedValue([]) },
       homework: {
         create: vi.fn().mockImplementation(({ data }: any) => Promise.resolve({ id: 'h1', ...data })),
         findMany: vi.fn().mockResolvedValue([{
@@ -1079,5 +1084,168 @@ describe("today's classes: institute timezone + role scoping (PR6 item 7)", () =
     expect(where.dayOfWeek).toBe(3);
     expect(where.OR).toBeUndefined();
     expect(where.batchId).toBeUndefined();
+  });
+});
+
+describe('role scoping + wording (PR7)', () => {
+  const teacherPrisma = (): any => ({
+    batch: { findMany: vi.fn().mockResolvedValue([{ id: 'b-own' }]) },
+    timetableEntry: { findMany: vi.fn().mockResolvedValue([{ batchId: 'b-slot' }]) },
+    enrollment: {
+      findMany: vi.fn().mockImplementation(({ where }: any) =>
+        Promise.resolve(
+          where.batchId?.in
+            ? [{ studentId: 's-own' }, { studentId: 's-slot' }]
+            : [{ batchId: 'b-own' }],
+        ),
+      ),
+    },
+    parentChild: { findMany: vi.fn().mockResolvedValue([{ childId: 'c1' }, { childId: 'c2' }]) },
+  });
+
+  it('receptionist cannot list tests or read a test result (item 1)', async () => {
+    const prisma: any = {
+      test: { findMany: vi.fn().mockResolvedValue([]) },
+      testAttempt: {
+        findFirst: vi.fn().mockResolvedValue({
+          id: 'a1', studentId: 's1', submittedAt: new Date(), test: { status: 'CLOSED' }, answers: [],
+        }),
+      },
+    };
+    const svc = new TestsService(prisma, realtime, audit, notifications);
+    await expect(svc.list(tenant(Role.RECEPTIONIST), user)).rejects.toBeInstanceOf(ForbiddenException);
+    expect(prisma.test.findMany).not.toHaveBeenCalled();
+    await expect(svc.result(tenant(Role.RECEPTIONIST), user, 'a1')).rejects.toBeInstanceOf(ForbiddenException);
+  });
+
+  it('teacher scope = assigned batches (class + timetable) and their students (item 4)', async () => {
+    const prisma = teacherPrisma();
+    const t = tenant(Role.TEACHER);
+    const teacher = { ...user, id: 't1' };
+    expect(await scopedBatchIds(prisma, teacher, t)).toEqual(['b-own', 'b-slot']);
+    expect(await visibleStudentIds(prisma, teacher, t)).toEqual(['s-own', 's-slot']);
+    // Owner/Admin/Receptionist stay unrestricted.
+    expect(await scopedBatchIds(prisma, user, tenant(Role.ADMIN))).toBeNull();
+    expect(await visibleStudentIds(prisma, user, tenant(Role.RECEPTIONIST))).toBeNull();
+  });
+
+  it('teacher test list is scoped to own batches + own tests; student list to enrolled batches (items 4/7)', async () => {
+    const prisma: any = {
+      ...teacherPrisma(),
+      test: { findMany: vi.fn().mockResolvedValue([]) },
+    };
+    const svc = new TestsService(prisma, realtime, audit, notifications);
+    await svc.list(tenant(Role.TEACHER), { ...user, id: 't1' });
+    let where = prisma.test.findMany.mock.calls[0][0].where;
+    expect(where.OR).toEqual([{ batchId: { in: ['b-own', 'b-slot'] } }, { createdById: 't1' }]);
+
+    await svc.list(tenant(Role.STUDENT), { ...user, id: 's1' });
+    where = prisma.test.findMany.mock.calls[1][0].where;
+    expect(where.status).toBe('PUBLISHED');
+    expect(where.OR).toEqual([{ batchId: null }, { batchId: { in: ['b-own'] } }]);
+
+    // Parent: both children's batches.
+    prisma.enrollment.findMany.mockResolvedValue([{ batchId: 'b-c1' }, { batchId: 'b-c2' }]);
+    await svc.list(tenant(Role.PARENT), { ...user, id: 'p1' });
+    where = prisma.test.findMany.mock.calls[2][0].where;
+    expect(where.OR).toEqual([{ batchId: null }, { batchId: { in: ['b-c1', 'b-c2'] } }]);
+  });
+
+  it('announcement audience matrix per role (item 6)', async () => {
+    const prisma: any = {
+      ...teacherPrisma(),
+      announcement: { findMany: vi.fn().mockResolvedValue([]) },
+    };
+    const svc = new LearningService(prisma, realtime, audit, notifications);
+    const audiencesOf = async (role: Role, id = 'u1') => {
+      prisma.announcement.findMany.mockClear();
+      await svc.announcements(tenant(role), { ...user, id });
+      return prisma.announcement.findMany.mock.calls[0][0].where.AND[0];
+    };
+    expect(await audiencesOf(Role.RECEPTIONIST)).toEqual({ audience: 'ALL' });
+    expect(await audiencesOf(Role.STUDENT, 's1')).toEqual({
+      OR: [{ audience: 'ALL' }, { audience: 'STUDENTS' }, { audience: 'BATCH', batchId: { in: ['b-own'] } }],
+    });
+    prisma.enrollment.findMany.mockResolvedValue([{ batchId: 'b-c1' }, { batchId: 'b-c2' }]);
+    expect(await audiencesOf(Role.PARENT, 'p1')).toEqual({
+      OR: [{ audience: 'ALL' }, { audience: 'PARENTS' }, { audience: 'BATCH', batchId: { in: ['b-c1', 'b-c2'] } }],
+    });
+    expect(await audiencesOf(Role.TEACHER, 't1')).toEqual({
+      OR: [
+        { audience: 'ALL' }, { audience: 'TEACHERS' },
+        { audience: 'BATCH', batchId: { in: ['b-own', 'b-slot'] } }, { createdById: 't1' },
+      ],
+    });
+    expect(await audiencesOf(Role.ADMIN)).toEqual({});
+    expect(await audiencesOf(Role.OWNER)).toEqual({});
+  });
+
+  it('homework + batch announcement notify parents as well as students (item 5)', async () => {
+    const notify = vi.fn().mockResolvedValue([]);
+    const parentsOf = vi.fn().mockImplementation((_inst: string, child: string) =>
+      Promise.resolve([`parent-of-${child}`]));
+    const prisma: any = {
+      batch: { findFirst: vi.fn().mockResolvedValue({ id: 'b1' }) },
+      homework: { create: vi.fn().mockImplementation(({ data }: any) => Promise.resolve({ id: 'h1', ...data })) },
+      announcement: { create: vi.fn().mockImplementation(({ data }: any) => Promise.resolve({ id: 'a1', ...data })) },
+      enrollment: { findMany: vi.fn().mockResolvedValue([{ studentId: 's1' }, { studentId: 's2' }]) },
+    };
+    const svc = new LearningService(prisma, realtime, audit, { notify, parentsOf, notifyRoles: vi.fn() } as any);
+    const dueAt = new Date(Date.now() + 7 * 864e5).toISOString().slice(0, 10);
+    await svc.createHomework(tenant(Role.ADMIN), user, { title: 'DPP-1', batchId: 'b1', dueAt } as any);
+    expect(notify.mock.calls[0][0]).toEqual(expect.arrayContaining(['s1', 's2', 'parent-of-s1', 'parent-of-s2']));
+
+    notify.mockClear();
+    await svc.createAnnouncement(tenant(Role.ADMIN), user,
+      { title: 'Notice', body: 'Batch notice', audience: 'BATCH', batchId: 'b1' } as any);
+    expect(notify.mock.calls[0][0]).toEqual(expect.arrayContaining(['s1', 's2', 'parent-of-s1', 'parent-of-s2']));
+  });
+
+  it('published test notifies parents; teacher cannot create a test for another batch (items 4/5)', async () => {
+    const notify = vi.fn().mockResolvedValue([]);
+    const parentsOf = vi.fn().mockResolvedValue(['p1']);
+    const prisma: any = {
+      ...teacherPrisma(),
+      course: { findFirst: vi.fn().mockResolvedValue({ id: 'c1' }) },
+      test: {
+        create: vi.fn().mockImplementation(({ data }: any) =>
+          Promise.resolve({ id: 'test1', status: 'PUBLISHED', ...data })),
+        findFirst: vi.fn().mockResolvedValue({
+          id: 'test1', title: 'Mock', batchId: 'b-own', status: 'PUBLISHED',
+          questions: [], _count: { attempts: 0 }, batch: { id: 'b-own', name: 'Batch' },
+        }),
+      },
+      enrollment: { findMany: vi.fn().mockResolvedValue([{ studentId: 's1' }]) },
+    };
+    prisma.batch.findFirst = vi.fn().mockResolvedValue({ id: 'b-own', courseId: 'c1' });
+    const svc = new TestsService(prisma, realtime, audit, { notify, parentsOf, notifyRoles: vi.fn() } as any);
+    await svc.create(tenant(Role.TEACHER), { ...user, id: 't1' },
+      { title: 'Mock', batchId: 'b-own', status: 'PUBLISHED' } as any);
+    expect(notify.mock.calls[0][0]).toEqual(expect.arrayContaining(['s1', 'p1']));
+
+    await expect(
+      svc.create(tenant(Role.TEACHER), { ...user, id: 't1' }, { title: 'Mock 2', batchId: 'b-other' } as any),
+    ).rejects.toBeInstanceOf(ForbiddenException);
+  });
+
+  it('parent can ask a doubt for a named child, not for someone else\'s (item 3)', async () => {
+    const prisma: any = {
+      parentChild: { findMany: vi.fn().mockResolvedValue([{ childId: 'c1' }, { childId: 'c2' }]) },
+      doubt: { create: vi.fn().mockImplementation(({ data }: any) => Promise.resolve({ id: 'd1', ...data })) },
+      batch: { findMany: vi.fn().mockResolvedValue([{ teacherId: 't1' }]) },
+      timetableEntry: { findMany: vi.fn().mockResolvedValue([]) },
+      membership: { findMany: vi.fn().mockResolvedValue([{ userId: 'admin1' }]) },
+      enrollment: { findMany: vi.fn().mockResolvedValue([{ batchId: 'b-c2' }]) },
+    };
+    const notify = vi.fn().mockResolvedValue([]);
+    const svc = new LearningService(prisma, realtime, audit, { notify, parentsOf: vi.fn(), notifyRoles: vi.fn() } as any);
+    const d = await svc.createDoubt(tenant(Role.PARENT), { ...user, id: 'p1' },
+      { title: 'Torque doubt', body: 'Why zero?', studentId: 'c2' } as any);
+    expect(d.studentId).toBe('c2');
+    expect(notify.mock.calls[0][0]).toEqual(expect.arrayContaining(['t1', 'admin1']));
+    await expect(
+      svc.createDoubt(tenant(Role.PARENT), { ...user, id: 'p1' },
+        { title: 'Torque doubt', body: 'Why zero?', studentId: 'someone-else' } as any),
+    ).rejects.toThrow('Select which child');
   });
 });

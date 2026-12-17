@@ -49,7 +49,7 @@ export default function StudentsPage() {
 
   return (
     <div>
-      <PageHeader title="Students" description="All admitted students in this institute."
+      <PageHeader title="Students" description={role === "TEACHER" ? "Students in your assigned batches." : "All admitted students in this institute."}
         action={canAdmit ? <Button onClick={() => setAdmitOpen(true)}><Plus /> Direct admission</Button> : undefined} />
       <div className="mb-4 flex flex-wrap items-center gap-3">
         <SearchInput value={search} onChange={setSearch} />
@@ -63,7 +63,7 @@ export default function StudentsPage() {
       {students.isLoading ? <LoadingRows />
       : students.isError ? <ErrorState message={(students.error as Error)?.message} onRetry={() => students.refetch()} />
       : rows.length === 0 ? (
-        <EmptyState title="No students found" description="Admit a student directly, or convert an enquiry into an admission."
+        <EmptyState title="No students found" description={canAdmit ? "Admit a student directly, or convert an enquiry into an admission." : "Students enrolled in your batches will appear here."}
           action={canAdmit ? <Button onClick={() => setAdmitOpen(true)}><Plus /> Direct admission</Button> : undefined} />
       ) : (
         <Card><CardContent className="p-0">
