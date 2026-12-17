@@ -17,7 +17,17 @@ import {
  * stores the rotated refresh token in a FIRST-party httpOnly cookie on the
  * web origin. The refresh token is never returned to browser JavaScript.
  */
-const ACTIONS = new Set(["login", "verify-otp", "refresh", "logout", "change-password"]);
+const ACTIONS = new Set([
+  "login",
+  "verify-otp",
+  "refresh",
+  "logout",
+  "change-password",
+  "google-exchange",
+]);
+// BFF action -> API auth path suffix. Most match 1:1; the Google exchange
+// endpoint is nested under /auth/google/exchange on the API.
+const API_PATHS: Record<string, string> = { "google-exchange": "google/exchange" };
 const COOKIE_OPTS = {
   httpOnly: true,
   sameSite: "lax" as const,
@@ -90,7 +100,7 @@ export async function POST(
 
   let apiRes: Response;
   try {
-    apiRes = await fetch(`${serverApiUrl()}/auth/${action}`, {
+    apiRes = await fetch(`${serverApiUrl()}/auth/${API_PATHS[action] ?? action}`, {
       method: "POST",
       headers,
       body: body || undefined,

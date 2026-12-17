@@ -1,6 +1,6 @@
 "use client";
 import { useAuth } from "./store";
-import { withMustChangePassword, type MeResponse } from "./types";
+import { withMustChangePassword, type AuthResponse, type MeResponse } from "./types";
 
 export const API_URL = process.env.NEXT_PUBLIC_API_URL ?? "http://localhost:4000/api/v1";
 export const SOCKET_URL = process.env.NEXT_PUBLIC_SOCKET_URL ?? "http://localhost:4000";
@@ -22,6 +22,7 @@ const SESSION_PATHS = new Set([
   "/auth/verify-otp",
   "/auth/logout",
   "/auth/change-password",
+  "/auth/google-exchange",
 ]);
 
 let refreshing: Promise<boolean> | null = null;
@@ -139,9 +140,9 @@ export const qs = (params: Record<string, string | number | undefined | null>) =
 /**
  * Establish/restore the session from httpOnly cookies: POST /auth/refresh
  * (rotates + returns a fresh access token for memory/SSR-cookie sync), then
- * GET /auth/me. Used by the Google callback (which no longer carries
- * ?token=), the login page silent-restore, and Providers after a reload.
- * Returns null when there is no live session.
+ * GET /auth/me. Used by the login page silent-restore, Providers after a
+ * reload, and as the Google callback fallback when no exchange code is
+ * present. Returns null when there is no live session.
  */
 let restoring: Promise<MeResponse | null> | null = null;
 export async function restoreSession(): Promise<MeResponse | null> {
@@ -164,6 +165,33 @@ export async function restoreSession(): Promise<MeResponse | null> {
     })();
   }
   return restoring;
+}
+
+/**
+ * Finish Google sign-in: exchange the one-time code from the OAuth callback
+ * redirect for a session, same-origin via the BFF (which stores the refresh
+ * token in a first-party httpOnly cookie). The API's own cross-site cookie
+ * cannot be relied on here — browsers may block it (Vercel vs Render), which
+ * previously left Google users with an account but no session. Returns the
+ * same shape as restoreSession, or null if the code is invalid/expired/used.
+ */
+export async function exchangeGoogleCode(code: string): Promise<MeResponse | null> {
+  try {
+    const raw = await api<AuthResponse>("/auth/google-exchange", {
+      body: { code },
+      tenant: false,
+    });
+    const data = withMustChangePassword(raw);
+    if (!data?.user) return null;
+    await useAuth.getState().setAuth(data.accessToken ?? null, data.user, data.memberships ?? []);
+    return {
+      user: data.user,
+      memberships: data.memberships ?? [],
+      mustChangePassword: data.mustChangePassword,
+    };
+  } catch {
+    return null;
+  }
 }
 
 /** Where to send a user right after login / session restore. */

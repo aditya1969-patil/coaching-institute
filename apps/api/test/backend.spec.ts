@@ -4,7 +4,7 @@
  * negative-marking grading + rank/percentile, fee partial collect + receipt, OTP flow.
  */
 import { describe, expect, it, vi } from 'vitest';
-import { ForbiddenException, NotFoundException } from '@nestjs/common';
+import { ForbiddenException, NotFoundException, UnauthorizedException } from '@nestjs/common';
 import { Role } from '@coaching/shared';
 import { TenantGuard, RolesGuard } from '../src/common/guards';
 import { assertPlanCap } from '../src/common/scope';
@@ -256,6 +256,100 @@ describe('auth OTP flow', () => {
     await svc.register({ name: 'Test', email: 't@test.dev', password: 'Password@1' });
     expect(store.user.emailVerified).toBe(false);
     await expect(svc.login({ email: 't@test.dev', password: 'Password@1' })).rejects.toThrow(/verify your email/);
+  });
+});
+
+describe('Google exchange code (one-time session handoff)', () => {
+  function googleSvc() {
+    const store: any = {
+      user: {
+        id: 'u1', email: 'g@test.dev', name: 'Google User', googleId: 'gid1',
+        passwordHash: null, emailVerified: true, isSuperAdmin: false, tokenVersion: 0,
+      },
+      codes: [] as any[],
+    };
+    let seq = 0;
+    const prisma: any = {
+      user: {
+        findUnique: vi.fn().mockImplementation(() => Promise.resolve(store.user)),
+      },
+      otpCode: {
+        create: vi.fn().mockImplementation(({ data }: any) => {
+          const record = { id: `c${++seq}`, attempts: 0, usedAt: null, ...data };
+          store.codes.push(record);
+          return Promise.resolve(record);
+        }),
+        findFirst: vi.fn().mockImplementation(({ where }: any) =>
+          Promise.resolve(
+            store.codes.find(
+              (c: any) =>
+                c.codeHash === where.codeHash &&
+                c.purpose === where.purpose &&
+                !c.usedAt &&
+                c.expiresAt > new Date(),
+            ) ?? null,
+          ),
+        ),
+        updateMany: vi.fn().mockImplementation(({ where, data }: any) => {
+          let count = 0;
+          for (const c of store.codes) {
+            const matches =
+              (where.id === undefined || c.id === where.id) &&
+              (where.userId === undefined || c.userId === where.userId) &&
+              (where.purpose === undefined || c.purpose === where.purpose) &&
+              (where.usedAt === undefined || c.usedAt === where.usedAt);
+            if (matches) { Object.assign(c, data); count += 1; }
+          }
+          return Promise.resolve({ count });
+        }),
+      },
+      membership: { findMany: vi.fn().mockResolvedValue([]) },
+      refreshToken: { create: vi.fn().mockResolvedValue({}) },
+    };
+    const jwt: any = { signAsync: vi.fn().mockResolvedValue('access-token') };
+    return { svc: new AuthService(prisma, jwt, mail, push, realtime), store };
+  }
+
+  it('valid code returns the auth payload (hashed at rest, 2-minute expiry)', async () => {
+    const { svc, store } = googleSvc();
+    const before = Date.now();
+    const code = await svc.createGoogleExchangeCode('u1');
+    expect(code).toBeTruthy();
+    expect(store.codes).toHaveLength(1);
+    expect(store.codes[0].purpose).toBe('GOOGLE_EXCHANGE');
+    expect(store.codes[0].codeHash).toBe(sha256(code));
+    expect(store.codes[0].codeHash).not.toBe(code);
+    expect(store.codes[0].expiresAt.getTime()).toBeGreaterThan(before);
+    expect(store.codes[0].expiresAt.getTime()).toBeLessThanOrEqual(before + 2 * 60 * 1000 + 1000);
+    const out = await svc.exchangeGoogleCode(code);
+    expect(out.body.accessToken).toBe('access-token');
+    expect(out.body.user).toMatchObject({ id: 'u1', email: 'g@test.dev', emailVerified: true });
+    expect(out.refreshToken).toBeTruthy();
+  });
+
+  it('same code cannot be exchanged twice (single-use)', async () => {
+    const { svc } = googleSvc();
+    const code = await svc.createGoogleExchangeCode('u1');
+    await svc.exchangeGoogleCode(code);
+    await expect(svc.exchangeGoogleCode(code)).rejects.toBeInstanceOf(UnauthorizedException);
+  });
+
+  it('expired code is rejected', async () => {
+    const { svc, store } = googleSvc();
+    const code = await svc.createGoogleExchangeCode('u1');
+    store.codes[0].expiresAt = new Date(Date.now() - 1000);
+    await expect(svc.exchangeGoogleCode(code)).rejects.toBeInstanceOf(UnauthorizedException);
+  });
+
+  it('unknown code is rejected, and a newer code invalidates the prior one', async () => {
+    const { svc } = googleSvc();
+    await expect(svc.exchangeGoogleCode('not-a-real-code')).rejects.toBeInstanceOf(UnauthorizedException);
+    const first = await svc.createGoogleExchangeCode('u1');
+    const second = await svc.createGoogleExchangeCode('u1');
+    await expect(svc.exchangeGoogleCode(first)).rejects.toBeInstanceOf(UnauthorizedException);
+    await expect(svc.exchangeGoogleCode(second)).resolves.toMatchObject({
+      body: { accessToken: 'access-token' },
+    });
   });
 });
 

@@ -3,22 +3,31 @@ import * as React from "react";
 import { useRouter } from "next/navigation";
 import { Loader2 } from "lucide-react";
 import { toast } from "sonner";
-import { postLoginPath, restoreSession } from "@/lib/api";
+import { exchangeGoogleCode, postLoginPath, restoreSession } from "@/lib/api";
 
 /**
- * Google OAuth landing. The API sets httpOnly cookies and redirects here
- * WITHOUT any ?token= in the URL (tokens in URLs leak via history/logs).
- * We establish the session by calling /auth/refresh + /auth/me.
+ * Google OAuth landing. The API redirects here with a one-time ?code=
+ * (hashed at rest, single-use, 2-minute expiry — not a token). We exchange
+ * it same-origin via the BFF, which sets the first-party httpOnly refresh
+ * cookie; the API's own cross-site cookie may be blocked by the browser.
+ * Without a code (or if the exchange fails) we fall back to restoring the
+ * session from cookies.
  */
 export function CallbackClient() {
   const router = useRouter();
+  // The exchange code is strictly single-use: run exactly once even if the
+  // effect fires twice (StrictMode double-invoke), or the second attempt
+  // would fail against an already-used code.
+  const startedRef = React.useRef(false);
   React.useEffect(() => {
-    // Defensive: strip any legacy token param from history, never use it.
+    if (startedRef.current) return;
+    startedRef.current = true;
+    // Read the code BEFORE stripping params from history.
+    const code = new URLSearchParams(window.location.search).get("code");
     if (window.location.search) window.history.replaceState(null, "", "/auth/callback");
-    let cancelled = false;
     void (async () => {
-      const me = await restoreSession();
-      if (cancelled) return;
+      let me = code ? await exchangeGoogleCode(code) : null;
+      if (!me) me = await restoreSession();
       if (!me) {
         toast.error("Could not finish Google sign-in. Please log in again.");
         router.replace("/login");
@@ -28,7 +37,6 @@ export function CallbackClient() {
       router.replace(postLoginPath(me));
       router.refresh();
     })();
-    return () => { cancelled = true; };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
