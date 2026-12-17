@@ -14,7 +14,8 @@ import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Textarea } from "@/components/ui/textarea";
 import { api, ApiError } from "@/lib/api";
-import { useApiMutation, useList, useOne } from "@/lib/hooks";
+import { invalidateAndWait, useApiMutation, useList, useOne } from "@/lib/hooks";
+import { useQueryClient } from "@tanstack/react-query";
 import { useRole } from "@/lib/store";
 import { fmtDate, fmtDateTime, inr, titleCase } from "@/lib/utils";
 
@@ -38,6 +39,7 @@ const balanceOf = (i: Installment) => i.balance ?? Math.max(0, i.amount - (i.pai
 declare global { interface Window { Razorpay?: new (opts: Record<string, unknown>) => { open: () => void } } }
 
 export default function FeesPage() {
+  const qc = useQueryClient();
   const role = useRole();
   const isAdmin = role === "OWNER" || role === "ADMIN";
   const canCollect = isAdmin || role === "RECEPTIONIST";
@@ -97,6 +99,9 @@ export default function FeesPage() {
         handler: async (response: Record<string, string>) => {
           try {
             await api("/fees/verify-payment", { body: { ...response, installmentId: inst.id } });
+            // Refresh instalments/dues/payments before the popup, or the
+            // paid instalment keeps showing as due behind the toast.
+            await invalidateAndWait(qc, [["fees"], ["dues"], ["payments"]]);
             toast.success("Payment successful. Receipt is available in Payments.");
           } catch (e) {
             toast.error(e instanceof ApiError ? e.message : "Payment verification failed");
@@ -281,10 +286,10 @@ function CollectDialog({ installment, onClose, onReceipt }: {
     {
       invalidate: [["fees"], ["dues"], ["payments"]],
       onSuccess: (data) => {
-        toast.success(`Collected ${inr(Number(amount))}${data?.receiptNumber ? ` · Receipt ${data.receiptNumber}` : ""}`);
         onClose();
         const pid = data?.payment?.id ?? data?.id;
         if (pid) onReceipt(pid);
+        toast.success(`Collected ${inr(Number(amount))}${data?.receiptNumber ? ` · Receipt ${data.receiptNumber}` : ""}`);
       },
     },
   );

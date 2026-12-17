@@ -33,8 +33,8 @@ export function RegisterForm() {
     setBusy(true);
     try {
       await api("/auth/register", { body: values, tenant: false });
-      toast.success("We sent a 6-digit OTP to your email");
       router.push(`/verify-otp?email=${encodeURIComponent(values.email)}`);
+      toast.success("We sent a 6-digit OTP to your email");
     } catch (e) {
       toast.error(e instanceof ApiError ? e.message : "Registration failed. Please try again.");
     } finally { setBusy(false); }

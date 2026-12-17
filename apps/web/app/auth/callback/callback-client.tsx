@@ -29,11 +29,11 @@ export function CallbackClient() {
       let me = code ? await exchangeGoogleCode(code) : null;
       if (!me) me = await restoreSession();
       if (!me) {
-        toast.error("Could not finish Google sign-in. Please log in again.");
         router.replace("/login");
+        toast.error("Could not finish Google sign-in. Please log in again.");
         return;
       }
-      toast.success(`Welcome, ${me.user.name.split(" ")[0]}`);
+      // No Welcome popup on login (user rule).
       router.replace(postLoginPath(me));
       router.refresh();
     })();

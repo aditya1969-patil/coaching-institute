@@ -78,7 +78,9 @@ export function OnboardingForm() {
       const currentToken = useAuth.getState().accessToken ?? token;
       if (currentToken) await setAuth(currentToken, me.user, me.memberships ?? []);
       if (institute?.id) await setActiveInstitute(institute.id);
-      toast.success(`${values.name} is live. Welcome aboard!`);
+      // No success popup here: hard navigation below unloads the page
+      // immediately, so the toast was lost anyway; the dashboard itself
+      // is the confirmation.
       // Hard navigation, NOT router.push: while this page was open with
       // zero memberships, the footer's dashboard link could prefetch
       // /app/dashboard and the client router cache would store the app

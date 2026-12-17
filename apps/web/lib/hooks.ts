@@ -21,8 +21,28 @@ export function useOne<T>(key: QueryKey, path: string, enabled = true) {
 interface MutOpts<T> {
   invalidate?: QueryKey[];
   success?: string;
-  onSuccess?: (data: T) => void;
+  onSuccess?: (data: T) => void | Promise<void>;
   silentError?: boolean;
+}
+
+/**
+ * Invalidate and WAIT for active queries to refetch. Fire-and-forget
+ * invalidation was the stale-list + popup-before-screen bug: the success
+ * toast and dialog close happened instantly while the list behind updated
+ * seconds later (slow API), so the new record looked missing until the
+ * page was re-entered. Awaiting keeps the mutation pending (submit button
+ * loading) until the screen shows fresh data; only then do we close
+ * dialogs / navigate / toast. Refetch errors are swallowed here: the
+ * mutation itself succeeded, and the list query surfaces its own error
+ * state — it must not turn into a second, misleading mutation error.
+ */
+export async function invalidateAndWait(
+  qc: ReturnType<typeof useQueryClient>,
+  keys: QueryKey[],
+): Promise<void> {
+  await Promise.all(
+    keys.map((k) => qc.invalidateQueries({ queryKey: k }).catch(() => undefined)),
+  );
 }
 
 export function useApiMutation<T = unknown, V = unknown>(
@@ -32,10 +52,12 @@ export function useApiMutation<T = unknown, V = unknown>(
   const qc = useQueryClient();
   return useMutation({
     mutationFn: fn,
-    onSuccess: (data) => {
-      opts.invalidate?.forEach((k) => qc.invalidateQueries({ queryKey: k }));
+    onSuccess: async (data) => {
+      // Order matters (user rule): loading on click -> server -> list
+      // updated on screen -> dialog close/navigation -> popup last.
+      if (opts.invalidate?.length) await invalidateAndWait(qc, opts.invalidate);
+      await opts.onSuccess?.(data);
       if (opts.success) toast.success(opts.success);
-      opts.onSuccess?.(data);
     },
     onError: (e) => {
       if (!opts.silentError) toast.error(e instanceof ApiError ? e.message : "Something went wrong. Please try again.");
@@ -55,7 +77,7 @@ export function deleteWithUndo(opts: {
     if (cancelled) return;
     try {
       await opts.onConfirm();
-      opts.invalidate.forEach((k) => opts.qc.invalidateQueries({ queryKey: k }));
+      await invalidateAndWait(opts.qc, opts.invalidate);
       toast.success(`${opts.label} deleted`);
     } catch (e) {
       toast.error(e instanceof ApiError ? e.message : "Delete failed");

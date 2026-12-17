@@ -7,7 +7,8 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { api, ApiError } from "@/lib/api";
-import { useOne } from "@/lib/hooks";
+import { invalidateAndWait, useOne } from "@/lib/hooks";
+import { useQueryClient } from "@tanstack/react-query";
 import { useActiveMembership } from "@/lib/store";
 import { fmtDate, inr } from "@/lib/utils";
 
@@ -22,6 +23,7 @@ const FREE_FEATURES = ["Up to 50 current students", "Enquiries, admissions, batc
 const PRO_FEATURES = ["Unlimited students & staff", "Online tests, ranks & question bank", "Material, homework, doubt desk", "Reports, CSV export, audit log", "Online fee payment & certificates"];
 
 export default function BillingPage() {
+  const qc = useQueryClient();
   const membership = useActiveMembership();
   const billing = useOne<Billing>(["billing", "current"], "/billing/current");
   const [busy, setBusy] = React.useState(false);
@@ -56,8 +58,9 @@ export default function BillingPage() {
         handler: async (response: Record<string, string>) => {
           try {
             await api("/billing/verify", { body: response });
+            // Screen first (plan card updates), popup after.
+            await invalidateAndWait(qc, [["billing"], ["institute"]]);
             toast.success("Welcome to Pro! Unlimited students unlocked for 30 days.");
-            billing.refetch();
           } catch (e) {
             toast.error(e instanceof ApiError ? e.message : "Payment verification failed");
           }

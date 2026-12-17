@@ -102,7 +102,7 @@ export default function ProfilePage() {
             <CardHeader><CardTitle className="flex items-center gap-2"><Building2 className="h-5 w-5 text-primary" /> Active institute</CardTitle></CardHeader>
             <CardContent className="space-y-3">
               <SelectField value={active?.instituteId ?? ""} placeholder="Select institute"
-                onChange={async (v) => { await setActiveInstitute(v); qc.invalidateQueries(); router.refresh(); toast.success("Institute switched"); }}
+                onChange={async (v) => { await setActiveInstitute(v); await qc.invalidateQueries().catch(() => undefined); router.refresh(); toast.success("Institute switched"); }}
                 options={memberships.map((m) => ({ value: m.instituteId, label: `${m.institute.name} · ${titleCase(m.role)}` }))} />
               {freeOwnedMembership(memberships, user?.isSuperAdmin) ? (
                 <>
@@ -241,7 +241,7 @@ function PendingParentLinksCard() {
     try {
       await api(`/parent-links/${link.id}/${action}`, { method: "POST", body: {} });
       setLinks((ls) => ls.filter((l) => l.id !== link.id));
-      qc.invalidateQueries();
+      await qc.invalidateQueries().catch(() => undefined);
       toast.success(action === "accept" ? "Link accepted — you can now see your child's updates." : "Link declined.");
     } catch (e) {
       toast.error(e instanceof ApiError ? e.message : "Could not update the link. Please try again.");
