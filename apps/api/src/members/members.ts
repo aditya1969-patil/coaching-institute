@@ -12,6 +12,7 @@ import { MailService } from '../core/mail.service';
 import { RealtimeService } from '../core/realtime.gateway';
 import { AuditService, NotificationsService } from '../core/notifications.service';
 import { assertPlanCap } from '../common/scope';
+import { ListQuery, pagedResult, parsePaging, parseSort, searchTerm } from '../common/list';
 import { randomToken } from '../common/helpers';
 import { IsPhone, NAME_REGEX, Trim, TrimCollapse } from '../common/validators';
 
@@ -61,16 +62,38 @@ export class MembersService {
     private notifications: NotificationsService,
   ) {}
 
-  async list(tenant: TenantContext, viewer: RequestUser, role?: string) {
+  async list(tenant: TenantContext, viewer: RequestUser, role?: string, q: ListQuery & { status?: string } = {}) {
     if (role !== undefined && !(Object.values(Role) as string[]).includes(role)) {
       throw new BadRequestException('Invalid role filter');
     }
-    const rows = await this.prisma.membership.findMany({
-      where: { instituteId: tenant.instituteId, ...(role ? { role: role as any } : {}) },
-      include: { user: true },
-      orderBy: { createdAt: 'asc' },
-    });
-    return rows.map((m) => memberView(m, tenant.role, viewer.id));
+    if (q.status !== undefined && !Object.values(MembershipStatus).includes(q.status as MembershipStatus)) {
+      throw new BadRequestException('Invalid status filter');
+    }
+    const paging = parsePaging(q, 500, 500);
+    const term = searchTerm(q.search);
+    const where: any = {
+      instituteId: tenant.instituteId,
+      ...(role ? { role: role as any } : {}),
+      ...(q.status ? { status: q.status as any } : {}),
+      ...(term
+        ? { user: { OR: [{ name: { contains: term, mode: 'insensitive' } }, { email: { contains: term, mode: 'insensitive' } }, { phone: { contains: term } }] } }
+        : {}),
+    };
+    const orderBy = parseSort(q.sort, {
+      name: (dir) => ({ user: { name: dir } }),
+      createdAt: (dir) => ({ createdAt: dir }),
+      role: (dir) => ({ role: dir }),
+    }, { createdAt: 'asc' });
+    const [rows, total] = await Promise.all([
+      this.prisma.membership.findMany({
+        where,
+        // Only displayed fields — include:{user:true} loaded passwordHash.
+        include: { user: { select: { id: true, name: true, email: true, phone: true, avatarUrl: true } } },
+        orderBy, take: paging.take, skip: paging.skip,
+      }),
+      paging.paged ? this.prisma.membership.count({ where }) : Promise.resolve(0),
+    ]);
+    return pagedResult(rows.map((m) => memberView(m, tenant.role, viewer.id)), total, paging);
   }
 
   async invite(tenant: TenantContext, actor: RequestUser, dto: InviteDto) {
@@ -132,7 +155,7 @@ export class MembersService {
     await this.notifications.notify([user.id], tenant.instituteId, 'Welcome', `You joined ${inst?.name} as ${dto.role}`, '/app/dashboard', 'MEMBER');
     this.realtime.changed(tenant.instituteId, 'members', 'created', membership.id);
     await this.realtime.syncUserRooms(user.id).catch(() => undefined);
-    await this.audit.log(tenant.instituteId, actor.id, 'INVITE', 'member', membership.id, { role: dto.role, email });
+    await this.audit.log(tenant.instituteId, actor.id, 'INVITE', 'member', membership.id, { role: dto.role, email, name: user.name });
     return memberView(membership, tenant.role, actor.id);
   }
 
@@ -187,7 +210,7 @@ export class MembersService {
     } else {
       await this.realtime.syncUserRooms(m.userId).catch(() => undefined);
     }
-    await this.audit.log(tenant.instituteId, actor.id, 'UPDATE', 'member', id, dto as any);
+    await this.audit.log(tenant.instituteId, actor.id, 'UPDATE', 'member', id, { name: m.user.name, before: { role: m.role, status: m.status }, after: { role: updated.role, status: updated.status } });
     return memberView(updated, tenant.role, actor.id);
   }
 
@@ -204,7 +227,7 @@ export class MembersService {
 @Controller('members')
 export class MembersController {
   constructor(private svc: MembersService) {}
-  @Roles(Role.OWNER, Role.ADMIN, Role.TEACHER) @Get() list(@Tenant() t: TenantContext, @CurrentUser() u: RequestUser, @Query('role') role?: string) { return this.svc.list(t, u, role); }
+  @Roles(Role.OWNER, Role.ADMIN, Role.TEACHER) @Get() list(@Tenant() t: TenantContext, @CurrentUser() u: RequestUser, @Query('role') role?: string, @Query() q?: any) { return this.svc.list(t, u, role, q ?? {}); }
   @Roles(Role.OWNER, Role.ADMIN) @Post('invite')
   invite(@Tenant() t: TenantContext, @CurrentUser() u: RequestUser, @Body() dto: InviteDto) { return this.svc.invite(t, u, dto); }
   @Roles(Role.OWNER, Role.ADMIN) @Patch(':id')

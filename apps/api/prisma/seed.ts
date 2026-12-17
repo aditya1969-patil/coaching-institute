@@ -228,7 +228,7 @@ async function main() {
   const homework = await prisma.homework.create({
     data: {
       instituteId: iid, title: 'Kinematics DPP-1', description: 'Solve questions 1-20 from the DPP sheet.',
-      batchId: batchA.id, dueAt: new Date(Date.now() + 2 * 864e5), createdById: teacher.id,
+      batchId: batchA.id, subjectId: physics.id, maxMarks: 20, dueAt: new Date(Date.now() + 2 * 864e5), createdById: teacher.id,
     },
   });
   await prisma.homeworkSubmission.create({

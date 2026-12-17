@@ -1,6 +1,6 @@
 "use client";
 import * as React from "react";
-import { AlertTriangle, Inbox, Search } from "lucide-react";
+import { AlertTriangle, ChevronLeft, ChevronRight, Download, Inbox, Search } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
@@ -13,7 +13,7 @@ import {
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { titleCase } from "@/lib/utils";
 import { AvatarImage } from "@/components/ui/avatar";
-import { fetchAuthenticatedBlob, isApiUploadUrl, openAuthenticatedFile, ApiError } from "@/lib/api";
+import { downloadCsv, fetchAuthenticatedBlob, isApiUploadUrl, openAuthenticatedFile, ApiError } from "@/lib/api";
 import { toast } from "sonner";
 
 export { Logo } from "@/components/logo";
@@ -204,5 +204,60 @@ export function FileOpenButton({ url, children, className, variant, size }: {
       }}>
       {children}
     </Button>
+  );
+}
+
+/** Sort dropdown: value is "<field>:asc|desc" matching the API sort param. */
+export function SortSelect({ value, onChange, options }: {
+  value: string; onChange: (v: string) => void;
+  options: { value: string; label: string }[];
+}) {
+  return (
+    <SelectField value={value} onChange={onChange} placeholder="Sort…"
+      options={options} />
+  );
+}
+
+/** CSV export button: downloads the given export path, toast on failure. */
+export function ExportButton({ path, filename, label = "Export CSV" }: {
+  path: string; filename: string; label?: string;
+}) {
+  const [busy, setBusy] = React.useState(false);
+  return (
+    <Button variant="outline" loading={busy} onClick={async () => {
+      setBusy(true);
+      try {
+        await downloadCsv(path, filename);
+        toast.success("Export downloaded");
+      } catch (e) {
+        toast.error(e instanceof ApiError ? e.message : "Export failed. Please try again.");
+      } finally { setBusy(false); }
+    }}>
+      <Download /> {label}
+    </Button>
+  );
+}
+
+/** Prev/next pager for server-paginated lists. */
+export function Pager({ page, pageSize, total, onPage }: {
+  page: number; pageSize: number; total: number; onPage: (p: number) => void;
+}) {
+  const pages = Math.max(1, Math.ceil(total / pageSize));
+  if (total <= pageSize) return null;
+  const from = (page - 1) * pageSize + 1;
+  const to = Math.min(total, page * pageSize);
+  return (
+    <div className="mt-4 flex flex-wrap items-center justify-between gap-2 text-sm text-muted-foreground">
+      <span>Showing {from}–{to} of {total}</span>
+      <div className="flex items-center gap-2">
+        <Button size="sm" variant="outline" disabled={page <= 1} onClick={() => onPage(page - 1)}>
+          <ChevronLeft /> Prev
+        </Button>
+        <span>Page {page} of {pages}</span>
+        <Button size="sm" variant="outline" disabled={page >= pages} onClick={() => onPage(page + 1)}>
+          Next <ChevronRight />
+        </Button>
+      </div>
+    </div>
   );
 }

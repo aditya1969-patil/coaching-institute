@@ -6,16 +6,19 @@ import {
 import { ApiBearerAuth, ApiTags } from '@nestjs/swagger';
 import { Throttle } from '@nestjs/throttler';
 import { Transform } from 'class-transformer';
-import { IsEnum, IsInt, IsOptional, IsString, Max, MaxLength, Min } from 'class-validator';
+import { IsBoolean, IsDateString, IsEnum, IsIn, IsInt, IsOptional, IsString, Max, MaxLength, Min } from 'class-validator';
 import { createHmac, timingSafeEqual } from 'crypto';
 import Razorpay from 'razorpay';
 import {
   deriveInstallmentStatus, DiscountStatus, feeDayStart, feeDueCutoff, installmentBalance,
-  InstallmentStatus, isInstallmentDue, PaymentMethod, Role, summarizeInstallments,
+  installmentPayable, InstallmentStatus, isInstallmentDue, lateFeeNet, PaymentMethod, Role,
+  summarizeInstallments,
 } from '@coaching/shared';
 import { PrismaService } from '../prisma/prisma.service';
 import { CurrentUser, Public, RequestUser, Roles, Tenant, TenantContext } from '../common/decorators';
 import { receiptNo } from '../common/helpers';
+import { dateRangeWhere, ListQuery, pagedResult, parsePaging, parseSort, searchTerm } from '../common/list';
+import { accrueLateFees, policyOf } from '../common/late-fee';
 import { MailService } from '../core/mail.service';
 import { RealtimeService } from '../core/realtime.gateway';
 import { AuditService, NotificationsService } from '../core/notifications.service';
@@ -33,12 +36,29 @@ export class CollectDto {
   /** Optimistic-lock version of the installment, when the client sends one. */
   @IsOptional() @IsInt() @Min(1) version?: number;
 }
+export class AdjustInstallmentDto {
+  @IsOptional() @IsInt() @Min(0) @Max(MAX_AMOUNT_INR) amount?: number;
+  @IsOptional() @IsDateString() dueDate?: string;
+  @IsOptional() @trim() @IsString() @MaxLength(500) reason?: string;
+  @IsOptional() @IsInt() @Min(1) version?: number;
+}
 export class DiscountDto {
   @IsOptional() @trim() @IsString() @MaxLength(64) studentId?: string;
   @IsOptional() @trim() @IsString() @MaxLength(64) installmentId?: string;
   @IsOptional() @IsInt() @Min(1) @Max(MAX_AMOUNT_INR) amount?: number;
   @IsOptional() @trim() @IsString() @MaxLength(500) reason?: string;
   @IsOptional() @IsEnum(DiscountStatus) status?: DiscountStatus;
+}
+export class LateFeePolicyDto {
+  @IsOptional() @IsBoolean() enabled?: boolean;
+  @IsOptional() @IsInt() @Min(0) @Max(90) graceDays?: number;
+  @IsOptional() @IsIn(['FLAT', 'PERCENT']) type?: 'FLAT' | 'PERCENT';
+  @IsOptional() @IsInt() @Min(0) @Max(MAX_AMOUNT_INR) value?: number;
+}
+export class WaiveLateFeeDto {
+  /** Omit to waive the full remaining late fee. */
+  @IsOptional() @IsInt() @Min(1) @Max(MAX_AMOUNT_INR) amount?: number;
+  @trim() @IsString() @MaxLength(500) reason!: string;
 }
 export class VerifyPaymentDto {
   // Optional at DTO level so an unconfigured server answers 503 (not 400) first;
@@ -145,17 +165,12 @@ export class FeesService {
       // Installment rows get the derived status/balance (stored status goes
       // stale at midnight); payment rows have no dueDate/paidAmount.
       if (r.dueDate === undefined || r.paidAmount === undefined) return base;
-      return { ...base, balance: installmentBalance(r), status: deriveInstallmentStatus(r, now) };
+      return { ...base, balance: installmentBalance(r), lateFeeNet: lateFeeNet(r), totalPayable: installmentPayable(r), status: deriveInstallmentStatus(r, now) };
     });
   }
 
-  async installments(t: TenantContext, user: RequestUser, status?: string, studentId?: string, limit?: string, offset?: string) {
-    // PERF-04: bounded pagination (limit honoured, hard cap 500).
-    if (limit !== undefined && (!Number.isInteger(Number(limit)) || Number(limit) < 1)) {
-      throw new BadRequestException('limit must be a positive integer');
-    }
-    const take = limit === undefined ? 500 : Math.min(Number(limit), 500);
-    const skip = Math.min(Math.max(Number(offset) || 0, 0), 100_000);
+  async installments(t: TenantContext, user: RequestUser, status?: string, studentId?: string, limit?: string, offset?: string, q: ListQuery & { from?: string; to?: string } = {}) {
+    const paging = parsePaging({ ...q, limit, offset }, 500, 500);
     if (status && !Object.values(InstallmentStatus).includes(status as InstallmentStatus)) {
       throw new BadRequestException('Invalid status filter');
     }
@@ -173,19 +188,92 @@ export class FeesService {
       [InstallmentStatus.PAID]: { status: 'PAID' },
       [InstallmentStatus.WAIVED]: { status: 'WAIVED' },
     };
-    const rows = await this.prisma.feeInstallment.findMany({
-      where: {
-        instituteId: t.instituteId,
-        ...(status ? statusWhere[status] : {}),
-        ...(studentId ? { studentId } : visible ? { studentId: { in: visible } } : {}),
+    // Search matches the student (name/email/phone) — resolve to ids first
+    // so the installment query itself stays indexed and scoped.
+    let searchIds: string[] | undefined;
+    const term = searchTerm(q.search);
+    if (term) {
+      const users = await this.prisma.user.findMany({
+        where: { OR: [{ name: { contains: term, mode: 'insensitive' } }, { email: { contains: term, mode: 'insensitive' } }, { phone: { contains: term } }] },
+        select: { id: true }, take: 1000,
+      });
+      searchIds = users.map((u) => u.id);
+      if (visible) searchIds = searchIds.filter((id) => visible.includes(id));
+      if (studentId) searchIds = searchIds.filter((id) => id === studentId);
+    }
+    const where: any = {
+      instituteId: t.instituteId,
+      ...(status ? statusWhere[status] : {}),
+      ...(searchIds ? { studentId: { in: searchIds } }
+        : studentId ? { studentId } : visible ? { studentId: { in: visible } } : {}),
+      ...(dateRangeWhere('dueDate', q.from, q.to) ?? {}),
+    };
+    const orderBy = parseSort(q.sort, {
+      dueDate: (dir) => ({ dueDate: dir }),
+      amount: (dir) => ({ amount: dir }),
+      createdAt: (dir) => ({ createdAt: dir }),
+    }, { dueDate: 'asc' });
+    if (status) {
+      // Derived status cannot be fully expressed in SQL (balance > 0), so a
+      // status filter loads the scoped set, derives, then pages in memory —
+      // total is then exact instead of approximate.
+      const all = await this.prisma.feeInstallment.findMany({ where, orderBy, take: 10_000 });
+      const filtered = (await this.enrich(all)).filter((r: any) => r.status === status);
+      return pagedResult(filtered.slice(paging.skip, paging.skip + paging.take), filtered.length, paging);
+    }
+    const [rows, total] = await Promise.all([
+      this.prisma.feeInstallment.findMany({ where, orderBy, take: paging.take, skip: paging.skip }),
+      paging.paged ? this.prisma.feeInstallment.count({ where }) : Promise.resolve(0),
+    ]);
+    return pagedResult(await this.enrich(rows), total, paging);
+  }
+
+  /**
+   * Adjust an installment's amount / due date (Owner/Admin only at the
+   * route). Money history is never rewritten: the amount cannot go below
+   * what is already paid, a fully-paid installment cannot be reopened by
+   * raising the amount without an explicit reason, and every change is
+   * audit-logged with before/after values.
+   */
+  async adjustInstallment(t: TenantContext, actor: RequestUser, id: string, dto: AdjustInstallmentDto) {
+    if (dto.amount === undefined && !dto.dueDate) {
+      throw new BadRequestException('Provide amount and/or dueDate to adjust');
+    }
+    const inst = await this.prisma.feeInstallment.findFirst({ where: { id, instituteId: t.instituteId } });
+    if (!inst) throw new NotFoundException('Installment not found');
+    if (inst.status === 'WAIVED') throw new BadRequestException('A waived installment cannot be adjusted');
+    if (dto.version !== undefined && dto.version !== inst.version) {
+      throw new ConflictException('This installment was changed by someone else. Refresh and try again.');
+    }
+    // Principal floor: paid money first covers principal, then late fee,
+    // so amount may go down to paidAmount - netLateFee without a negative
+    // balance. Below that, money history would be rewritten.
+    if (dto.amount !== undefined && dto.amount < inst.paidAmount - lateFeeNet(inst)) {
+      throw new BadRequestException(
+        `Amount cannot be less than the ₹${inst.paidAmount} already paid (net of late fee). Refund or waive instead.`,
+      );
+    }
+    if (dto.amount !== undefined && dto.amount > inst.amount && inst.paidAmount >= installmentPayable(inst) && !dto.reason) {
+      throw new BadRequestException('Give a reason when reopening a fully-paid installment');
+    }
+    const amount = dto.amount ?? inst.amount;
+    const updated = await this.prisma.feeInstallment.update({
+      where: { id },
+      data: {
+        amount,
+        ...(dto.dueDate ? { dueDate: new Date(dto.dueDate) } : {}),
+        status: inst.paidAmount >= amount + lateFeeNet(inst) ? 'PAID' : inst.paidAmount > 0 ? 'PARTIALLY_PAID' : 'PENDING',
+        version: { increment: 1 },
       },
-      orderBy: { dueDate: 'asc' },
-      take, skip,
     });
-    const enriched = await this.enrich(rows);
-    // Balance > 0 cannot be expressed in the DB filter above; drop rows whose
-    // derived status does not match (e.g. fully paid but never marked PAID).
-    return status ? enriched.filter((r: any) => r.status === status) : enriched;
+    this.realtime.changed(t.instituteId, 'fees', 'updated', id);
+    await this.audit.log(t.instituteId, actor.id, 'ADJUST', 'feeInstallment', id, {
+      before: { amount: inst.amount, dueDate: inst.dueDate },
+      after: { amount: updated.amount, dueDate: updated.dueDate },
+      reason: dto.reason ?? null,
+    });
+    const [enriched] = await this.enrich([updated]);
+    return enriched;
   }
 
   /**
@@ -208,7 +296,7 @@ export class FeesService {
       }),
       this.prisma.feeInstallment.findMany({
         where: scope,
-        select: { amount: true, paidAmount: true, dueDate: true, status: true },
+        select: { amount: true, paidAmount: true, dueDate: true, status: true, lateFeeAmount: true, lateFeeWaived: true },
       }),
     ]);
     const enriched = (await this.enrich(rows)).filter((r: any) => isInstallmentDue(r, now));
@@ -216,6 +304,7 @@ export class FeesService {
     return {
       totalDue: summary.outstanding,
       totalRemaining: summary.totalRemaining,
+      lateFeeOutstanding: summary.lateFeeOutstanding,
       overdueCount: summary.overdueCount,
       count: enriched.length,
       installments: enriched,
@@ -241,7 +330,7 @@ export class FeesService {
         if (dto.version !== undefined && dto.version !== inst.version) {
           throw new ConflictException('This installment was changed by someone else. Refresh and try again.');
         }
-        const balance = inst.amount - inst.paidAmount;
+        const balance = installmentBalance(inst);
         if (balance <= 0) throw new BadRequestException('Installment is already fully paid');
         if (dto.amount > balance) throw new BadRequestException(`Amount exceeds balance of ₹${balance}`);
         if (onlineMeta) {
@@ -268,7 +357,7 @@ export class FeesService {
           where: { id: installmentId },
           data: {
             paidAmount, version: { increment: 1 },
-            status: paidAmount >= inst.amount ? 'PAID' : 'PARTIALLY_PAID',
+            status: paidAmount >= installmentPayable(inst) ? 'PAID' : 'PARTIALLY_PAID',
           },
         });
         return { payment, installment: updated };
@@ -287,7 +376,7 @@ export class FeesService {
       await this.mail.sendGeneric(student.email, 'Fee receipt', `₹${dto.amount} received. Receipt no: ${result.payment.receiptNo}`);
     }
     this.realtime.changed(t.instituteId, 'fees', 'updated', installmentId);
-    await this.audit.log(t.instituteId, actor.id, 'COLLECT', 'feeInstallment', installmentId, { amount: dto.amount, receiptNo: result.payment.receiptNo });
+    await this.audit.log(t.instituteId, actor.id, 'COLLECT', 'feeInstallment', installmentId, { amount: dto.amount, receiptNo: result.payment.receiptNo, studentName: student?.name, method: dto.method });
     return { ...result, payment: { ...result.payment, receiptNumber: result.payment.receiptNo }, receiptNumber: result.payment.receiptNo, receipt: { receiptNo: result.payment.receiptNo, receiptNumber: result.payment.receiptNo, amount: dto.amount, studentName: student?.name } };
   }
 
@@ -311,11 +400,14 @@ export class FeesService {
     const student = await this.prisma.user.findUnique({
       where: { id: payment.studentId }, select: { id: true, name: true, email: true, phone: true },
     });
-    return { ...payment, receiptNumber: payment.receiptNo, student, balance: Math.max(0, payment.installment.amount - payment.installment.paidAmount) };
+    return { ...payment, receiptNumber: payment.receiptNo, student, balance: installmentBalance(payment.installment) };
   }
 
   async createDiscount(t: TenantContext, actor: RequestUser, dto: DiscountDto) {
     if (!dto.studentId || !dto.amount) throw new BadRequestException('studentId and amount are required');
+    if (!dto.reason || dto.reason.trim().length < 3) {
+      throw new BadRequestException('Give a short reason for the discount request');
+    }
     const member = await this.prisma.membership.findFirst({
       where: { instituteId: t.instituteId, userId: dto.studentId, role: 'STUDENT', status: 'ACTIVE' },
     });
@@ -328,13 +420,15 @@ export class FeesService {
         where: { id: dto.installmentId, instituteId: t.instituteId, studentId: dto.studentId },
       });
       if (!inst) throw new NotFoundException('Installment not found for this student');
-      remaining = installmentBalance(inst);
+      remaining = Math.max(0, inst.amount - Math.max(0, inst.paidAmount - lateFeeNet(inst)));
     } else {
       const rows = await this.prisma.feeInstallment.findMany({
         where: { instituteId: t.instituteId, studentId: dto.studentId, status: { in: ['PENDING', 'PARTIALLY_PAID', 'OVERDUE'] } },
-        select: { amount: true, paidAmount: true },
+        select: { amount: true, paidAmount: true, lateFeeAmount: true, lateFeeWaived: true },
       });
-      remaining = rows.reduce((s, r) => s + installmentBalance(r), 0);
+      remaining = rows.reduce(
+        (s, r) => s + Math.max(0, r.amount - Math.max(0, r.paidAmount - lateFeeNet(r))), 0,
+      );
     }
     if (remaining <= 0) throw new BadRequestException('This student has no remaining fee balance to discount');
     if (dto.amount > remaining) {
@@ -348,12 +442,25 @@ export class FeesService {
     });
     await this.notifications.notifyRoles(t.instituteId, ['OWNER', 'ADMIN'], 'Discount approval requested', `₹${dto.amount} discount requested`, '/app/fees', 'DISCOUNT');
     this.realtime.changed(t.instituteId, 'fees', 'created', d.id);
-    await this.audit.log(t.instituteId, actor.id, 'DISCOUNT_REQUEST', 'discountRequest', d.id);
+    await this.audit.log(t.instituteId, actor.id, 'DISCOUNT_REQUEST', 'discountRequest', d.id, { amount: dto.amount, reason: dto.reason ?? null, studentId: dto.studentId });
     return d;
   }
 
-  listDiscounts(t: TenantContext) {
-    return this.prisma.discountRequest.findMany({ where: { instituteId: t.instituteId }, orderBy: { createdAt: 'desc' } });
+  async listDiscounts(t: TenantContext) {
+    const rows = await this.prisma.discountRequest.findMany({
+      where: { instituteId: t.instituteId }, orderBy: { createdAt: 'desc' },
+    });
+    const ids = [...new Set(rows.flatMap((r) => [r.studentId, r.requestedById, r.decidedById]).filter(Boolean))] as string[];
+    const users = ids.length
+      ? await this.prisma.user.findMany({ where: { id: { in: ids } }, select: { id: true, name: true } })
+      : [];
+    const byId = new Map(users.map((u) => [u.id, u.name]));
+    return rows.map((r) => ({
+      ...r,
+      studentName: byId.get(r.studentId) ?? null,
+      requestedByName: r.requestedById ? byId.get(r.requestedById) ?? null : null,
+      decidedByName: r.decidedById ? byId.get(r.decidedById) ?? null : null,
+    }));
   }
 
   async decideDiscount(t: TenantContext, actor: RequestUser, id: string, status: DiscountStatus) {
@@ -372,6 +479,11 @@ export class FeesService {
         throw new ConflictException('Discount request already decided');
       }
       const d = await tx.discountRequest.findUnique({ where: { id } });
+      // Separation of duties: an Admin cannot decide their own request.
+      // The Owner is the final authority and may decide their own.
+      if (d && d.requestedById === actor.id && t.role !== Role.OWNER) {
+        throw new ForbiddenException('You cannot approve or reject your own discount request — ask the Owner or another Admin');
+      }
       if (status === DiscountStatus.APPROVED && d) {
         let remaining = d.amount;
         // Lock target installments so a parallel collect/discount cannot interleave.
@@ -386,7 +498,7 @@ export class FeesService {
         });
         for (const inst of pending) {
           if (remaining <= 0) break;
-          const reducible = Math.max(0, inst.amount - inst.paidAmount);
+          const reducible = Math.max(0, inst.amount - Math.max(0, inst.paidAmount - lateFeeNet(inst)));
           const cut = Math.min(reducible, remaining);
           if (cut <= 0) continue;
           const amount = inst.amount - cut;
@@ -394,7 +506,7 @@ export class FeesService {
             where: { id: inst.id },
             data: {
               amount, discount: inst.discount + cut, version: { increment: 1 },
-              status: inst.paidAmount >= amount ? 'PAID' : inst.status,
+              status: inst.paidAmount >= amount + lateFeeNet(inst) ? 'PAID' : inst.status,
             },
           });
           remaining -= cut;
@@ -403,7 +515,27 @@ export class FeesService {
       return d;
     });
     this.realtime.changed(t.instituteId, 'fees', 'updated', id);
-    await this.audit.log(t.instituteId, actor.id, `DISCOUNT_${status}`, 'discountRequest', id);
+    await this.audit.log(t.instituteId, actor.id, `DISCOUNT_${status}`, 'discountRequest', id, { amount: updated?.amount, studentId: updated?.studentId });
+    if (updated) {
+      const parents = await activeParentIds(this.prisma, t.instituteId, updated.studentId);
+      const approved = status === DiscountStatus.APPROVED;
+      await this.notifications.notify(
+        [updated.studentId, ...parents], t.instituteId,
+        approved ? 'Fee discount approved' : 'Fee discount not approved',
+        approved
+          ? `A discount of ₹${updated.amount} has been applied to your fees.`
+          : `The discount request of ₹${updated.amount} was not approved. Please contact the institute office.`,
+        '/app/fees', 'DISCOUNT',
+      );
+      if (updated.requestedById && updated.requestedById !== actor.id) {
+        await this.notifications.notify(
+          [updated.requestedById], t.instituteId,
+          approved ? 'Discount request approved' : 'Discount request rejected',
+          `Your discount request of ₹${updated.amount} was ${approved ? 'approved' : 'rejected'}.`,
+          '/app/fees', 'DISCOUNT',
+        );
+      }
+    }
     return updated;
   }
 
@@ -421,7 +553,7 @@ export class FeesService {
     if (claimed.count === 0) {
       const inst = await this.prisma.feeInstallment.findFirst({ where: { id: installmentId, instituteId: t.instituteId } });
       if (!inst) throw new NotFoundException('Installment not found');
-      if (inst.amount - inst.paidAmount <= 0) throw new BadRequestException('Installment is already fully paid');
+      if (installmentBalance(inst) <= 0) throw new BadRequestException('Installment is already fully paid');
       throw new HttpException(
         'A reminder was already sent for this installment in the last 24 hours',
         HttpStatus.TOO_MANY_REQUESTS,
@@ -429,15 +561,94 @@ export class FeesService {
     }
     const inst = await this.prisma.feeInstallment.findFirst({ where: { id: installmentId, instituteId: t.instituteId } });
     if (!inst) throw new NotFoundException('Installment not found');
-    const balance = inst.amount - inst.paidAmount;
+    const balance = installmentBalance(inst);
     const parents = await activeParentIds(this.prisma, t.instituteId, inst.studentId);
     await this.notifications.notify([inst.studentId, ...parents], t.instituteId, 'Fee reminder', `₹${balance} due by ${inst.dueDate.toDateString()}`, '/app/fees', 'FEE');
     const targets = await this.prisma.user.findMany({ where: { id: { in: [inst.studentId, ...parents] } } });
     for (const u of targets) {
       await this.mail.sendGeneric(u.email, 'Fee payment reminder', `₹${balance} is due by ${inst.dueDate.toDateString()}.`);
     }
-    await this.audit.log(t.instituteId, actor.id, 'REMIND', 'feeInstallment', installmentId);
+    await this.audit.log(t.instituteId, actor.id, 'REMIND', 'feeInstallment', installmentId, { amount: balance });
     return { message: 'Reminder sent' };
+  }
+
+  /** Late-fee policy (chunk 5): readable by fee staff, editable Owner/Admin. */
+  async lateFeePolicy(t: TenantContext) {
+    const inst = await this.prisma.institute.findUnique({
+      where: { id: t.instituteId },
+      select: { lateFeeEnabled: true, lateFeeGraceDays: true, lateFeeType: true, lateFeeValue: true },
+    });
+    if (!inst) throw new NotFoundException('Institute not found');
+    return policyOf(inst);
+  }
+
+  async updateLateFeePolicy(t: TenantContext, actor: RequestUser, dto: LateFeePolicyDto) {
+    const current = await this.lateFeePolicy(t);
+    const next = {
+      enabled: dto.enabled ?? current.enabled,
+      graceDays: dto.graceDays ?? current.graceDays,
+      type: dto.type ?? current.type,
+      value: dto.value ?? current.value,
+    };
+    if (next.type === 'PERCENT' && next.value > 100) {
+      throw new BadRequestException('Percentage late fee cannot exceed 100% per month');
+    }
+    if (next.enabled && next.value <= 0) {
+      throw new BadRequestException('Set a late-fee amount/percentage before enabling late fee');
+    }
+    await this.prisma.institute.update({
+      where: { id: t.instituteId },
+      data: {
+        lateFeeEnabled: next.enabled, lateFeeGraceDays: next.graceDays,
+        lateFeeType: next.type, lateFeeValue: next.value,
+      },
+    });
+    await this.audit.log(t.instituteId, actor.id, 'UPDATE', 'lateFeePolicy', t.instituteId, {
+      before: current, after: next,
+    });
+    // Apply immediately so staff see the effect without waiting for the
+    // hourly job. Accrual only raises charges; disabling/softening the
+    // policy never silently removes an already-accrued fee (waive it).
+    const accrued = next.enabled ? await accrueLateFees(this.prisma, new Date(), t.instituteId) : 0;
+    this.realtime.changed(t.instituteId, 'fees', 'updated', t.instituteId);
+    return { ...next, accruedInstallments: accrued };
+  }
+
+  /** Waive (part of) an accrued late fee — Owner/Admin, reason + audit. */
+  async waiveLateFee(t: TenantContext, actor: RequestUser, installmentId: string, dto: WaiveLateFeeDto) {
+    if (!dto.reason || dto.reason.trim().length < 3) {
+      throw new BadRequestException('Give a short reason for waiving the late fee');
+    }
+    const inst = await this.prisma.feeInstallment.findFirst({
+      where: { id: installmentId, instituteId: t.instituteId },
+    });
+    if (!inst) throw new NotFoundException('Installment not found');
+    const net = lateFeeNet(inst);
+    if (net <= 0) throw new BadRequestException('This instalment has no late fee to waive');
+    const waive = dto.amount ?? net;
+    if (waive > net) throw new BadRequestException(`Waiver exceeds the late fee of ₹${net}`);
+    const lateFeeWaived = (inst.lateFeeWaived ?? 0) + waive;
+    const updated = await this.prisma.feeInstallment.update({
+      where: { id: installmentId },
+      data: {
+        lateFeeWaived, lateFeeWaiveReason: dto.reason.trim(), version: { increment: 1 },
+        status: inst.paidAmount >= inst.amount + Math.max(0, (inst.lateFeeAmount ?? 0) - lateFeeWaived)
+          ? 'PAID' : inst.status,
+      },
+    });
+    this.realtime.changed(t.instituteId, 'fees', 'updated', installmentId);
+    await this.audit.log(t.instituteId, actor.id, 'WAIVE_LATE_FEE', 'feeInstallment', installmentId, {
+      amount: waive, reason: dto.reason.trim(), studentId: inst.studentId,
+      before: { lateFeeWaived: inst.lateFeeWaived ?? 0 }, after: { lateFeeWaived },
+    });
+    const parents = await activeParentIds(this.prisma, t.instituteId, inst.studentId);
+    await this.notifications.notify(
+      [inst.studentId, ...parents], t.instituteId,
+      'Late fee waived', `A late fee of ₹${waive} on your instalment has been waived.`,
+      '/app/fees', 'FEE',
+    );
+    const [enriched] = await this.enrich([updated]);
+    return enriched;
   }
 
   async createFeeOrder(t: TenantContext, user: RequestUser, installmentId: string) {
@@ -445,7 +656,7 @@ export class FeesService {
     const inst = await this.prisma.feeInstallment.findFirst({ where: { id: installmentId, instituteId: t.instituteId } });
     if (!inst) throw new NotFoundException('Installment not found');
     await assertFeeStudentVisible(this.prisma, user, t, inst.studentId);
-    const balance = inst.amount - inst.paidAmount;
+    const balance = installmentBalance(inst);
     if (balance <= 0) throw new BadRequestException('Installment is already fully paid');
     const order = await rzp.orders.create({
       amount: balance * 100, currency: 'INR',
@@ -629,7 +840,7 @@ export class BillingService {
       throw new ConflictException('This payment has already been used');
     }
     const out = await this.activateProFromOrder(order.id, paymentId);
-    if (!out.idempotent) await this.audit.log(t.instituteId, actor.id, 'UPGRADE', 'billing', t.instituteId);
+    if (!out.idempotent) await this.audit.log(t.instituteId, actor.id, 'UPGRADE', 'billing', t.instituteId, { plan: out.plan, amount: order.amount });
     return out;
   }
 
@@ -695,8 +906,10 @@ export class BillingService {
 @Controller('fees')
 export class FeesController {
   constructor(private svc: FeesService) {}
-  @Roles(Role.OWNER, Role.ADMIN, Role.RECEPTIONIST, Role.STUDENT, Role.PARENT) @Get('installments') installments(@Tenant() t: TenantContext, @CurrentUser() u: RequestUser, @Query('status') s?: string, @Query('studentId') sid?: string, @Query('limit') l?: string, @Query('offset') o?: string) { return this.svc.installments(t, u, s, sid, l, o); }
+  @Roles(Role.OWNER, Role.ADMIN, Role.RECEPTIONIST, Role.STUDENT, Role.PARENT) @Get('installments') installments(@Tenant() t: TenantContext, @CurrentUser() u: RequestUser, @Query('status') s?: string, @Query('studentId') sid?: string, @Query('limit') l?: string, @Query('offset') o?: string, @Query() q?: any) { return this.svc.installments(t, u, s, sid, l, o, q ?? {}); }
   @Roles(Role.OWNER, Role.ADMIN, Role.RECEPTIONIST, Role.STUDENT, Role.PARENT) @Get('dues') dues(@Tenant() t: TenantContext, @CurrentUser() u: RequestUser) { return this.svc.dues(t, u); }
+  @Roles(Role.OWNER, Role.ADMIN) @Patch('installments/:id')
+  adjust(@Tenant() t: TenantContext, @CurrentUser() u: RequestUser, @Param('id') id: string, @Body() d: AdjustInstallmentDto) { return this.svc.adjustInstallment(t, u, id, d); }
   @Roles(Role.OWNER, Role.ADMIN, Role.RECEPTIONIST) @Post('installments/:id/collect')
   collect(@Tenant() t: TenantContext, @CurrentUser() u: RequestUser, @Param('id') id: string, @Body() d: CollectDto) { return this.svc.collect(t, u, id, d); }
   @Roles(Role.OWNER, Role.ADMIN, Role.RECEPTIONIST, Role.STUDENT, Role.PARENT) @Get('payments') payments(@Tenant() t: TenantContext, @CurrentUser() u: RequestUser) { return this.svc.payments(t, u); }
@@ -709,6 +922,12 @@ export class FeesController {
     if (!d.status) throw new BadRequestException('status is required');
     return this.svc.decideDiscount(t, u, id, d.status);
   }
+  @Roles(Role.OWNER, Role.ADMIN, Role.RECEPTIONIST) @Get('late-fee-policy')
+  lateFeePolicy(@Tenant() t: TenantContext) { return this.svc.lateFeePolicy(t); }
+  @Roles(Role.OWNER, Role.ADMIN) @Patch('late-fee-policy')
+  updateLateFeePolicy(@Tenant() t: TenantContext, @CurrentUser() u: RequestUser, @Body() d: LateFeePolicyDto) { return this.svc.updateLateFeePolicy(t, u, d); }
+  @Roles(Role.OWNER, Role.ADMIN) @Post('installments/:id/waive-late-fee')
+  waiveLateFee(@Tenant() t: TenantContext, @CurrentUser() u: RequestUser, @Param('id') id: string, @Body() d: WaiveLateFeeDto) { return this.svc.waiveLateFee(t, u, id, d); }
   @Throttle({ default: { limit: 10, ttl: 60_000 } })
   @Roles(Role.OWNER, Role.ADMIN, Role.RECEPTIONIST) @Post('remind/:installmentId')
   remind(@Tenant() t: TenantContext, @CurrentUser() u: RequestUser, @Param('installmentId') id: string) { return this.svc.remind(t, u, id); }

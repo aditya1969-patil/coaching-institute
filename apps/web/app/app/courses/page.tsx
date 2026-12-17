@@ -4,7 +4,8 @@ import { useQueryClient } from "@tanstack/react-query";
 import { toast } from "sonner";
 import { BookOpen, ChevronDown, ChevronRight, Pencil, Plus, Trash2 } from "lucide-react";
 import {
-  ConfirmDialog, EmptyState, ErrorState, Field, LoadingCards, PageHeader,
+  ConfirmDialog, EmptyState, ErrorState, Field, LoadingCards, PageHeader, SearchInput,
+  SelectField, SortSelect,
 } from "@/components/common";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -17,7 +18,7 @@ import { deleteWithUndo, useApiMutation, useList } from "@/lib/hooks";
 import { useRole } from "@/lib/store";
 import { inr } from "@/lib/utils";
 
-interface Course { id: string; name: string; description?: string | null; fee?: number | null; duration?: string | null }
+interface Course { id: string; name: string; description?: string | null; fee?: number | null; duration?: string | null; defaultInstallments?: number | null }
 interface Subject { id: string; name: string; courseId: string }
 interface Chapter { id: string; name: string; title?: string; subjectId: string; order?: number }
 
@@ -26,16 +27,43 @@ export default function CoursesPage() {
   const canWrite = role === "OWNER" || role === "ADMIN";
   const [courseDialog, setCourseDialog] = React.useState<Course | "new" | null>(null);
   const [expanded, setExpanded] = React.useState<string | null>(null);
-  const courses = useList<Course>(["courses"], "/courses");
+  const [search, setSearch] = React.useState("");
+  const [active, setActive] = React.useState("ALL");
+  const [sort, setSort] = React.useState("createdAt:asc");
+  const listParams = new URLSearchParams({
+    ...(search ? { search } : {}),
+    ...(active !== "ALL" ? { isActive: active } : {}),
+    sort,
+  });
+  const courses = useList<Course>(["courses", search, active, sort], `/courses?${listParams.toString()}`);
 
   return (
     <div>
-      <PageHeader title="Courses" description="JEE, NEET and Foundation courses with subjects and chapters."
+      <PageHeader title="Courses" description={role === "STUDENT" ? "Your course, subjects and chapters." : role === "PARENT" ? "Your child's course, subjects and chapters." : "Courses with subjects and chapters."}
         action={canWrite ? <Button onClick={() => setCourseDialog("new")}><Plus /> New course</Button> : undefined} />
+      <div className="mb-4 flex flex-wrap items-center gap-3">
+        <SearchInput value={search} onChange={setSearch} placeholder="Search courses…" />
+        {canWrite ? (
+          <div className="w-40">
+            <SelectField value={active} onChange={setActive} placeholder="All courses"
+              options={[{ value: "ALL", label: "All courses" }, { value: "true", label: "Active" }, { value: "false", label: "Inactive" }]} />
+          </div>
+        ) : null}
+        <div className="w-44">
+          <SortSelect value={sort} onChange={setSort} options={[
+            { value: "createdAt:asc", label: "Oldest first" },
+            { value: "name:asc", label: "Name A–Z" },
+            { value: "name:desc", label: "Name Z–A" },
+            { value: "fee:desc", label: "Fee high–low" },
+            { value: "fee:asc", label: "Fee low–high" },
+          ]} />
+        </div>
+        <Badge variant="secondary">{(courses.data ?? []).length} courses</Badge>
+      </div>
       {courses.isLoading ? <LoadingCards />
       : courses.isError ? <ErrorState message={(courses.error as Error)?.message} onRetry={() => courses.refetch()} />
       : (courses.data ?? []).length === 0 ? (
-        <EmptyState title="No courses yet" description="Create your first course, then add subjects and chapters."
+        <EmptyState title="No courses yet" description={canWrite ? "Create your first course, then add subjects and chapters." : "Your course will appear here once you are enrolled in a batch."}
           action={canWrite ? <Button onClick={() => setCourseDialog("new")}><Plus /> New course</Button> : undefined} />
       ) : (
         <div className="grid gap-5 lg:grid-cols-2">
@@ -81,6 +109,7 @@ function CourseDialog({ course, onClose }: { course: Course | null; onClose: () 
   const [form, setForm] = React.useState({
     name: course?.name ?? "", description: course?.description ?? "",
     fee: course?.fee ? String(course.fee) : "",
+    defaultInstallments: course?.defaultInstallments ? String(course.defaultInstallments) : "3",
     durationMonths: course?.duration ? String(parseInt(course.duration, 10) || "") : "",
   });
   const [confirmDelete, setConfirmDelete] = React.useState(false);
@@ -89,7 +118,8 @@ function CourseDialog({ course, onClose }: { course: Course | null; onClose: () 
       const body = {
         name: form.name, description: form.description || undefined,
         fee: form.fee ? Number(form.fee) : undefined,
-        duration: form.durationMonths ? `${Number(form.durationMonths)} months` : undefined,
+        defaultInstallments: form.defaultInstallments ? Number(form.defaultInstallments) : undefined,
+        duration: form.durationMonths ? `${Number(form.durationMonths)} month${Number(form.durationMonths) === 1 ? "" : "s"}` : undefined,
       };
       return course ? api(`/courses/${course.id}`, { method: "PATCH", body }) : api("/courses", { body });
     },
@@ -109,8 +139,13 @@ function CourseDialog({ course, onClose }: { course: Course | null; onClose: () 
             <Field label="Description"><Textarea value={form.description} onChange={(e) => setForm({ ...form, description: e.target.value })} /></Field>
             <div className="grid gap-4 sm:grid-cols-3">
               <Field label="Fee (₹)"><Input type="number" min={0} value={form.fee} onChange={(e) => setForm({ ...form, fee: e.target.value })} /></Field>
+              <Field label="Instalments (fee plan)"><Input type="number" min={1} max={24} value={form.defaultInstallments} onChange={(e) => setForm({ ...form, defaultInstallments: e.target.value })} /></Field>
               <Field label="Duration (months)"><Input type="number" min={1} value={form.durationMonths} onChange={(e) => setForm({ ...form, durationMonths: e.target.value })} /></Field>
             </div>
+            <p className="text-xs text-muted-foreground">
+              Fee + instalments are the fee-plan template offered at admission. Changing them
+              affects future admissions only — existing students&apos; instalments stay as they are.
+            </p>
             <DialogFooter>
               {course ? (
                 <Button type="button" variant="destructive" className="sm:mr-auto" onClick={() => setConfirmDelete(true)}><Trash2 /> Delete</Button>
@@ -137,6 +172,12 @@ function Subjects({ courseId, canWrite }: { courseId: string; canWrite: boolean 
   const qc = useQueryClient();
   const [newSubject, setNewSubject] = React.useState("");
   const [openSubject, setOpenSubject] = React.useState<string | null>(null);
+  const [editingSubject, setEditingSubject] = React.useState<Subject | null>(null);
+  const [subjectName, setSubjectName] = React.useState("");
+  const renameSubject = useApiMutation(
+    () => api(`/subjects/${editingSubject?.id}`, { method: "PATCH", body: { name: subjectName } }),
+    { invalidate: [["subjects"]], success: "Subject updated", onSuccess: () => setEditingSubject(null) },
+  );
   const subjects = useList<Subject>(["subjects", courseId], `/subjects?courseId=${courseId}`);
   const add = useApiMutation(
     () => api("/subjects", { body: { name: newSubject, courseId } }),
@@ -153,16 +194,33 @@ function Subjects({ courseId, canWrite }: { courseId: string; canWrite: boolean 
               {openSubject === s.id ? <ChevronDown className="h-4 w-4" /> : <ChevronRight className="h-4 w-4" />} {s.name}
             </button>
             {canWrite ? (
-              <Button size="sm" variant="ghost" aria-label={`Delete ${s.name}`}
-                onClick={() => deleteWithUndo({ label: `Subject (${s.name})`, qc, invalidate: [["subjects"]],
-                  onConfirm: () => api(`/subjects/${s.id}`, { method: "DELETE" }) })}>
-                <Trash2 className="text-destructive" />
-              </Button>
+              <span className="flex">
+                <Button size="sm" variant="ghost" aria-label={`Edit ${s.name}`}
+                  onClick={() => { setEditingSubject(s); setSubjectName(s.name); }}>
+                  <Pencil />
+                </Button>
+                <Button size="sm" variant="ghost" aria-label={`Delete ${s.name}`}
+                  onClick={() => deleteWithUndo({ label: `Subject (${s.name})`, qc, invalidate: [["subjects"]],
+                    onConfirm: () => api(`/subjects/${s.id}`, { method: "DELETE" }) })}>
+                  <Trash2 className="text-destructive" />
+                </Button>
+              </span>
             ) : null}
           </div>
           {openSubject === s.id ? <Chapters subjectId={s.id} canWrite={canWrite} /> : null}
         </div>
       ))}
+      {editingSubject ? (
+        <form method="post" className="flex gap-2 pt-1" onSubmit={(e) => {
+          e.preventDefault();
+          if (subjectName.trim().length < 2) return toast.error("Enter a subject name");
+          renameSubject.mutate(undefined as never);
+        }}>
+          <Input value={subjectName} onChange={(e) => setSubjectName(e.target.value)} aria-label="Subject name" />
+          <Button type="submit" variant="secondary" loading={renameSubject.isPending}>Save</Button>
+          <Button type="button" variant="outline" onClick={() => setEditingSubject(null)}>Cancel</Button>
+        </form>
+      ) : null}
       {canWrite ? (
         <form method="post" className="flex gap-2 pt-1" onSubmit={(e) => {
           e.preventDefault();
@@ -180,6 +238,12 @@ function Subjects({ courseId, canWrite }: { courseId: string; canWrite: boolean 
 function Chapters({ subjectId, canWrite }: { subjectId: string; canWrite: boolean }) {
   const qc = useQueryClient();
   const [name, setName] = React.useState("");
+  const [editingChapter, setEditingChapter] = React.useState<Chapter | null>(null);
+  const [chapterTitle, setChapterTitle] = React.useState("");
+  const renameChapter = useApiMutation(
+    () => api(`/chapters/${editingChapter?.id}`, { method: "PATCH", body: { title: chapterTitle } }),
+    { invalidate: [["chapters"]], success: "Chapter updated", onSuccess: () => setEditingChapter(null) },
+  );
   const chapters = useList<Chapter>(["chapters", subjectId], `/chapters?subjectId=${subjectId}`);
   const add = useApiMutation(
     () => api("/chapters", { body: { title: name, subjectId } }),
@@ -195,16 +259,33 @@ function Chapters({ subjectId, canWrite }: { subjectId: string; canWrite: boolea
             <li key={ch.id} className="flex items-center justify-between text-sm">
               <span>{i + 1}. {ch.title ?? ch.name}</span>
               {canWrite ? (
-                <Button size="sm" variant="ghost" aria-label="Delete chapter"
-                  onClick={() => deleteWithUndo({ label: "Chapter", qc, invalidate: [["chapters"]],
-                    onConfirm: () => api(`/chapters/${ch.id}`, { method: "DELETE" }) })}>
-                  <Trash2 className="text-destructive" />
-                </Button>
+                <span className="flex">
+                  <Button size="sm" variant="ghost" aria-label="Edit chapter"
+                    onClick={() => { setEditingChapter(ch); setChapterTitle(ch.title ?? ch.name ?? ""); }}>
+                    <Pencil />
+                  </Button>
+                  <Button size="sm" variant="ghost" aria-label="Delete chapter"
+                    onClick={() => deleteWithUndo({ label: "Chapter", qc, invalidate: [["chapters"]],
+                      onConfirm: () => api(`/chapters/${ch.id}`, { method: "DELETE" }) })}>
+                    <Trash2 className="text-destructive" />
+                  </Button>
+                </span>
               ) : null}
             </li>
           ))}
         </ul>
       )}
+      {editingChapter ? (
+        <form method="post" className="flex gap-2 pt-2" onSubmit={(e) => {
+          e.preventDefault();
+          if (chapterTitle.trim().length < 2) return toast.error("Enter a chapter name");
+          renameChapter.mutate(undefined as never);
+        }}>
+          <Input value={chapterTitle} onChange={(e) => setChapterTitle(e.target.value)} aria-label="Chapter title" className="h-9" />
+          <Button type="submit" size="sm" variant="secondary" loading={renameChapter.isPending}>Save</Button>
+          <Button type="button" size="sm" variant="outline" onClick={() => setEditingChapter(null)}>Cancel</Button>
+        </form>
+      ) : null}
       {canWrite ? (
         <form method="post" className="flex gap-2 pt-2" onSubmit={(e) => {
           e.preventDefault();

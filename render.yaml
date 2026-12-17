@@ -8,7 +8,11 @@ services:
     runtime: node
     plan: free
     buildCommand: npm ci --include=dev && npm run build:shared && npm run build --workspace=@coaching/api
-    startCommand: npm run start --workspace=@coaching/api
+    # PR7: schema sync runs on every deploy so additive schema changes
+    # (new columns/tables) apply before the server starts. `prisma db push`
+    # never drops data on its own — a destructive change fails the deploy
+    # instead of wiping the database (no --accept-data-loss, ever).
+    startCommand: npm run prisma:push --workspace=@coaching/api && npm run start --workspace=@coaching/api
     healthCheckPath: /health
     envVars:
       - key: NODE_ENV

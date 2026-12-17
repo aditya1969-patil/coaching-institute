@@ -9,7 +9,8 @@ import { instituteDayOfWeek, Role } from '@coaching/shared';
 import { PrismaService } from '../prisma/prisma.service';
 import { CurrentUser, RequestUser, Roles, Tenant, TenantContext } from '../common/decorators';
 import { overlaps } from '../common/helpers';
-import { enrolledBatchIds, visibleStudentIds } from '../common/scope';
+import { enrolledBatchIds, scopedBatchIds, visibleStudentIds } from '../common/scope';
+import { ListQuery, pagedResult, parsePaging, parseSort, searchTerm } from '../common/list';
 import { RealtimeService } from '../core/realtime.gateway';
 import { AuditService } from '../core/notifications.service';
 
@@ -27,15 +28,6 @@ export class TimetableDto {
   @IsOptional() @Trim() @IsString() @MaxLength(5) endTime?: string;
 }
 
-function page(limit?: string, offset?: string) {
-  const l = limit === undefined ? 200 : Number(limit);
-  const o = offset === undefined ? 0 : Number(offset);
-  if (!Number.isInteger(l) || l < 1 || !Number.isInteger(o) || o < 0) {
-    throw new BadRequestException('limit/offset must be positive integers');
-  }
-  return { take: Math.min(l, 500), skip: Math.min(o, 100_000) };
-}
-
 @Injectable()
 export class TimetableService {
   constructor(
@@ -44,22 +36,52 @@ export class TimetableService {
     private audit: AuditService,
   ) {}
 
-  async list(t: TenantContext, batchId?: string, teacherId?: string, limit?: string, offset?: string, dayOfWeek?: number, extraWhere?: any) {
-    const rows = await this.prisma.timetableEntry.findMany({
-      where: {
-        instituteId: t.instituteId,
-        ...(batchId ? { batchId } : {}),
-        ...(teacherId ? { teacherId } : {}),
-        ...(dayOfWeek !== undefined ? { dayOfWeek } : {}),
-        ...(extraWhere ?? {}),
-      },
-      include: {
-        batch: { select: { id: true, name: true } },
-        subject: { select: { id: true, name: true } },
-      },
-      orderBy: [{ dayOfWeek: 'asc' }, { startTime: 'asc' }],
-      ...page(limit, offset),
-    });
+  async list(t: TenantContext, batchId?: string, teacherId?: string, limit?: string, offset?: string, dayOfWeek?: number, extraWhere?: any, user?: RequestUser, q: ListQuery & { dayOfWeek?: string } = {}) {
+    // PR7 items 4/7: the weekly list is scoped like today() — teacher own
+    // batches, student/parent enrolled batches. today() passes extraWhere
+    // itself, so only scope when a user is given without extraWhere.
+    let scopeWhere: any = {};
+    if (user && !extraWhere) {
+      const scope = await scopedBatchIds(this.prisma, user, t);
+      if (scope) {
+        if (batchId && !scope.includes(batchId)) return pagedResult([], 0, parsePaging({ ...q, limit, offset }, 200, 500));
+        scopeWhere = batchId ? {} : { batchId: { in: scope } };
+      }
+    }
+    const paging = parsePaging({ ...q, limit, offset }, 200, 500);
+    const term = searchTerm(q.search);
+    const dayFilter = dayOfWeek ?? (q.dayOfWeek !== undefined ? Number(q.dayOfWeek) : undefined);
+    if (dayFilter !== undefined && (!Number.isInteger(dayFilter) || dayFilter < 0 || dayFilter > 6)) {
+      throw new BadRequestException('dayOfWeek must be 0-6');
+    }
+    const where: any = {
+      instituteId: t.instituteId,
+      ...scopeWhere,
+      ...(batchId ? { batchId } : {}),
+      ...(teacherId ? { teacherId } : {}),
+      ...(dayFilter !== undefined ? { dayOfWeek: dayFilter } : {}),
+      ...(extraWhere ?? {}),
+      ...(term ? { AND: [{ OR: [
+        { room: { contains: term, mode: 'insensitive' } },
+        { batch: { name: { contains: term, mode: 'insensitive' } } },
+        { subject: { name: { contains: term, mode: 'insensitive' } } },
+      ] }] } : {}),
+    };
+    const orderBy = parseSort(q.sort, {
+      dayOfWeek: (dir) => [{ dayOfWeek: dir }, { startTime: 'asc' }],
+      startTime: (dir) => ({ startTime: dir }),
+    }, [{ dayOfWeek: 'asc' }, { startTime: 'asc' }]);
+    const [rows, total] = await Promise.all([
+      this.prisma.timetableEntry.findMany({
+        where,
+        include: {
+          batch: { select: { id: true, name: true } },
+          subject: { select: { id: true, name: true } },
+        },
+        orderBy, take: paging.take, skip: paging.skip,
+      }),
+      paging.paged ? this.prisma.timetableEntry.count({ where }) : Promise.resolve(0),
+    ]);
     const teacherIds = [...new Set(rows.map((r) => r.teacherId).filter(Boolean))] as string[];
     const teachers = teacherIds.length
       ? await this.prisma.user.findMany({ where: { id: { in: teacherIds } }, select: { id: true, name: true } })
@@ -67,11 +89,11 @@ export class TimetableService {
     const byId = new Map(teachers.map((x) => [x.id, x.name]));
     // Teacher as an object too (PR6 item 6): the timetable UI reads
     // slot.teacher.name, which never existed, so teachers never showed.
-    return rows.map((r) => ({
+    return pagedResult(rows.map((r) => ({
       ...r,
       teacherName: r.teacherId ? byId.get(r.teacherId) ?? null : null,
       teacher: r.teacherId && byId.has(r.teacherId) ? { id: r.teacherId, name: byId.get(r.teacherId) } : null,
-    }));
+    })), total, paging);
   }
 
   /**
@@ -216,7 +238,7 @@ export class TimetableService {
 export class TimetableController {
   constructor(private svc: TimetableService) {}
   @Get('today') today(@Tenant() t: TenantContext, @CurrentUser() u: RequestUser) { return this.svc.today(t, u); }
-  @Get() list(@Tenant() t: TenantContext, @Query('batchId') b?: string, @Query('teacherId') te?: string, @Query('limit') l?: string, @Query('offset') o?: string) { return this.svc.list(t, b, te, l, o); }
+  @Get() list(@Tenant() t: TenantContext, @CurrentUser() u: RequestUser, @Query('batchId') b?: string, @Query('teacherId') te?: string, @Query('limit') l?: string, @Query('offset') o?: string, @Query() q?: any) { return this.svc.list(t, b, te, l, o, undefined, undefined, u, q ?? {}); }
   @Roles(Role.OWNER, Role.ADMIN) @Post() create(@Tenant() t: TenantContext, @CurrentUser() u: RequestUser, @Body() d: TimetableDto) { return this.svc.create(t, u, d); }
   @Roles(Role.OWNER, Role.ADMIN) @Patch(':id') update(@Tenant() t: TenantContext, @CurrentUser() u: RequestUser, @Param('id') id: string, @Body() d: TimetableDto) { return this.svc.update(t, u, id, d); }
   @Roles(Role.OWNER, Role.ADMIN) @Delete(':id') remove(@Tenant() t: TenantContext, @CurrentUser() u: RequestUser, @Param('id') id: string) { return this.svc.remove(t, u, id); }

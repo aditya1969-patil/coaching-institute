@@ -13,6 +13,7 @@ import { PrismaService } from '../prisma/prisma.service';
 import { MailService } from '../core/mail.service';
 import { PushService } from '../core/push.service';
 import { RealtimeService } from '../core/realtime.gateway';
+import { AuditService } from '../core/notifications.service';
 import { randomToken, refreshTokenHash, sha256 } from '../common/helpers';
 import { isHttpUrl, isValidPhone } from '../common/validators';
 
@@ -41,6 +42,7 @@ export class AuthService {
     private mail: MailService,
     private push: PushService,
     private realtime: RealtimeService,
+    private audit: AuditService,
   ) {}
 
   async memberships(userId: string) {
@@ -247,6 +249,7 @@ export class AuthService {
       user.lockedUntil = null;
     }
     if (!user.emailVerified) throw new UnauthorizedException('Please verify your email with the OTP first');
+    await this.audit.log(null, user.id, 'LOGIN', 'auth', user.id, { name: user.name, email: user.email, method: 'password' });
     return this.authPayload(user);
   }
 
@@ -371,6 +374,7 @@ export class AuthService {
       data: { revokedAt: new Date() },
     });
     await this.realtime.evictUser(record.userId).catch(() => undefined);
+    await this.audit.log(null, record.userId, 'PASSWORD_RESET', 'auth', record.userId);
     return { message: 'Password reset successful. Please log in.' };
   }
 
@@ -402,6 +406,7 @@ export class AuthService {
       where: { userId, revokedAt: null },
       data: { revokedAt: new Date() },
     });
+    await this.audit.log(null, userId, 'PASSWORD_CHANGE', 'auth', userId, { name: updated.name, email: updated.email });
     return this.authPayload(updated);
   }
 
@@ -444,6 +449,7 @@ export class AuthService {
         });
       }
     }
+    await this.audit.log(null, user.id, 'LOGIN', 'auth', user.id, { name: user.name, email: user.email, method: 'google' });
     return this.authPayload(user);
   }
 

@@ -6,13 +6,13 @@ import { ApiBearerAuth, ApiTags } from '@nestjs/swagger';
 import { Throttle } from '@nestjs/throttler';
 import { Transform, Type } from 'class-transformer';
 import {
-  ArrayMaxSize, IsArray, IsDateString, IsEmail, IsEnum, IsInt, IsOptional, IsString,
+  ArrayMaxSize, IsArray, IsDateString, IsEmail, IsEnum, IsIn, IsInt, IsOptional, IsString,
   Matches, Max, MaxLength, Min, MinLength, ValidateNested,
 } from 'class-validator';
 import * as bcrypt from 'bcryptjs';
 import {
-  attendancePercentage, deriveInstallmentStatus, EnquiryStatus, FREE_PLAN_STUDENT_CAP, installmentBalance, Role,
-  summarizeInstallments,
+  summarizeAttendance, deriveInstallmentStatus, EnquiryStatus, feeDayStart, feeDueCutoff,
+  FREE_PLAN_STUDENT_CAP, installmentBalance, Role, summarizeInstallments,
 } from '@coaching/shared';
 import { PrismaService } from '../prisma/prisma.service';
 import { CurrentUser, RequestUser, Roles, Tenant, TenantContext } from '../common/decorators';
@@ -21,6 +21,8 @@ import { RealtimeService } from '../core/realtime.gateway';
 import { AuditService, NotificationsService } from '../core/notifications.service';
 import { randomToken } from '../common/helpers';
 import { feeVisibleStudentIds } from '../fees/fees';
+import { visibleStudentIds } from '../common/scope';
+import { dateRangeWhere, ListQuery, pagedResult, parsePaging, parseSort, searchOr, searchTerm } from '../common/list';
 
 const MAX_FEE_INR = 1_000_000;
 const PHONE_RE = /^\+?[0-9][0-9\s-]{5,18}[0-9]$/;
@@ -39,6 +41,8 @@ function isUniqueViolation(e: any): boolean {
   return e?.code === 'P2002';
 }
 
+export const FOLLOW_UP_OUTCOMES = ['NO_ANSWER', 'INTERESTED', 'VISIT_PLANNED', 'NOT_INTERESTED', 'OTHER'] as const;
+
 export class EnquiryDto {
   @IsOptional() @trim() @IsString() @MinLength(2) @MaxLength(100) name?: string;
   @IsOptional() @trim() @IsString() @MaxLength(20) @Matches(PHONE_RE, { message: 'phone must be a valid phone number' }) phone?: string;
@@ -52,6 +56,14 @@ export class EnquiryDto {
   @IsOptional() @trim() @IsString() @MaxLength(50) source?: string;
   /** Optimistic-lock version, when the client sends one. */
   @IsOptional() @IsInt() @Min(1) version?: number;
+}
+export class FollowUpDto {
+  @trim() @IsString() @MinLength(2) @MaxLength(1000) note!: string;
+  @IsOptional() @IsIn([...FOLLOW_UP_OUTCOMES]) outcome?: string;
+  /** Next follow-up date (YYYY-MM-DD). Omit to clear the pending follow-up. */
+  @IsOptional() @IsDateString() nextFollowUpAt?: string;
+  @IsOptional() @trim() @IsString() @MaxLength(64) assignedToId?: string;
+  @IsOptional() @IsEnum(EnquiryStatus) status?: EnquiryStatus;
 }
 export class InstallmentInput {
   @IsInt() @Min(0) @Max(MAX_FEE_INR) amount!: number;
@@ -77,9 +89,16 @@ export class UpdateStudentDto {
   @IsOptional() @trim() @IsString() @MinLength(2) @MaxLength(100) name?: string;
   @IsOptional() @trim() @IsString() @MaxLength(20) @Matches(PHONE_RE, { message: 'phone must be a valid phone number' }) phone?: string;
   @IsOptional() @trim() @IsString() @MaxLength(2048) avatarUrl?: string;
+  /** Deactivate/reactivate the student membership (history is kept). */
+  @IsOptional() @IsIn(['ACTIVE', 'INACTIVE']) status?: 'ACTIVE' | 'INACTIVE';
+  /** Batch transfer: move enrolment from fromBatchId (or all batches) to toBatchId. */
+  @IsOptional() @trim() @IsString() @MaxLength(64) fromBatchId?: string;
+  @IsOptional() @trim() @IsString() @MaxLength(64) toBatchId?: string;
 }
 
-const STAFF_ROLES = ['OWNER', 'ADMIN', 'RECEPTIONIST', 'TEACHER'];
+// Enquiry follow-up owners (chunk 5): front-desk roles only — teachers
+// have no enquiry access, so they cannot be assigned follow-ups.
+const STAFF_ROLES = ['OWNER', 'ADMIN', 'RECEPTIONIST'];
 
 @Injectable()
 export class EnquiriesService {
@@ -106,15 +125,152 @@ export class EnquiriesService {
     if (!m) throw new NotFoundException('Assignee not found in this institute');
   }
 
-  list(t: TenantContext, status?: string) {
+  async list(t: TenantContext, status?: string, q: ListQuery & { courseId?: string; source?: string; assignedToId?: string; from?: string; to?: string; followUp?: string } = {}) {
     if (status && !Object.values(EnquiryStatus).includes(status as EnquiryStatus)) {
       throw new BadRequestException('Invalid status filter');
     }
-    return this.prisma.enquiry.findMany({
-      where: { instituteId: t.instituteId, ...(status ? { status: status as any } : {}) },
-      include: { course: { select: { id: true, name: true } } },
-      orderBy: { createdAt: 'desc' },
+    const paging = parsePaging(q, 500, 500);
+    const term = searchTerm(q.search);
+    // Follow-up buckets on the institute calendar: overdue = date passed,
+    // due = today, upcoming = future. Closed enquiries never count.
+    const now = new Date();
+    const followUpWhere: Record<string, any> = {
+      overdue: { followUpAt: { lt: feeDayStart(now) }, status: { in: ['NEW', 'CONTACTED', 'VISIT_SCHEDULED'] } },
+      due: { followUpAt: { gte: feeDayStart(now), lt: feeDueCutoff(now) }, status: { in: ['NEW', 'CONTACTED', 'VISIT_SCHEDULED'] } },
+      upcoming: { followUpAt: { gte: feeDueCutoff(now) }, status: { in: ['NEW', 'CONTACTED', 'VISIT_SCHEDULED'] } },
+      dueOrOverdue: { followUpAt: { lt: feeDueCutoff(now) }, status: { in: ['NEW', 'CONTACTED', 'VISIT_SCHEDULED'] } },
+    };
+    if (q.followUp && !followUpWhere[q.followUp]) throw new BadRequestException('Invalid followUp filter');
+    const where: any = {
+      instituteId: t.instituteId,
+      ...(status ? { status: status as any } : {}),
+      ...(q.courseId ? { courseId: q.courseId } : {}),
+      ...(q.source ? { source: q.source } : {}),
+      ...(q.assignedToId ? { assignedToId: q.assignedToId } : {}),
+      ...(q.followUp ? followUpWhere[q.followUp] : {}),
+      ...(dateRangeWhere('createdAt', q.from, q.to) ?? {}),
+      ...(term ? { OR: searchOr(term, ['name', 'phone', 'email', 'message']) } : {}),
+    };
+    const orderBy = parseSort(q.sort, {
+      createdAt: (dir) => ({ createdAt: dir }),
+      name: (dir) => ({ name: dir }),
+      followUpAt: (dir) => ({ followUpAt: dir }),
+      status: (dir) => ({ status: dir }),
+    }, { createdAt: 'desc' });
+    const [rows, total] = await Promise.all([
+      this.prisma.enquiry.findMany({
+        where,
+        include: { course: { select: { id: true, name: true } } },
+        orderBy, take: paging.take, skip: paging.skip,
+      }),
+      paging.paged ? this.prisma.enquiry.count({ where }) : Promise.resolve(0),
+    ]);
+    const assigneeIds = [...new Set(rows.map((r) => r.assignedToId).filter(Boolean))] as string[];
+    const assignees = assigneeIds.length
+      ? await this.prisma.user.findMany({ where: { id: { in: assigneeIds } }, select: { id: true, name: true } })
+      : [];
+    const assigneeById = new Map(assignees.map((u) => [u.id, u.name]));
+    const enriched = rows.map((r) => ({
+      ...r, assignedToName: r.assignedToId ? assigneeById.get(r.assignedToId) ?? null : null,
+    }));
+    return pagedResult(enriched, total, paging);
+  }
+
+  /** Staff who can own a follow-up (receptionist cannot list members). */
+  async assignees(t: TenantContext) {
+    const members = await this.prisma.membership.findMany({
+      where: { instituteId: t.instituteId, status: 'ACTIVE', role: { in: STAFF_ROLES as any } },
+      select: { userId: true, role: true },
     });
+    const users = await this.prisma.user.findMany({
+      where: { id: { in: members.map((m) => m.userId) } }, select: { id: true, name: true },
+    });
+    const byId = new Map(users.map((u) => [u.id, u.name]));
+    return members.map((m) => ({ id: m.userId, name: byId.get(m.userId) ?? 'Staff', role: m.role }));
+  }
+
+  /** Due + overdue follow-ups for the dashboard widget, soonest first. */
+  async dueFollowUps(t: TenantContext) {
+    const now = new Date();
+    const rows = await this.prisma.enquiry.findMany({
+      where: {
+        instituteId: t.instituteId,
+        status: { in: ['NEW', 'CONTACTED', 'VISIT_SCHEDULED'] },
+        followUpAt: { lt: feeDueCutoff(now) },
+      },
+      include: { course: { select: { id: true, name: true } } },
+      orderBy: { followUpAt: 'asc' }, take: 50,
+    });
+    const assigneeIds = [...new Set(rows.map((r) => r.assignedToId).filter(Boolean))] as string[];
+    const assignees = assigneeIds.length
+      ? await this.prisma.user.findMany({ where: { id: { in: assigneeIds } }, select: { id: true, name: true } })
+      : [];
+    const byId = new Map(assignees.map((u) => [u.id, u.name]));
+    return {
+      count: rows.length,
+      overdueCount: rows.filter((r) => r.followUpAt && r.followUpAt.getTime() < feeDayStart(now).getTime()).length,
+      enquiries: rows.map((r) => ({
+        ...r, assignedToName: r.assignedToId ? byId.get(r.assignedToId) ?? null : null,
+      })),
+    };
+  }
+
+  async listFollowUps(t: TenantContext, enquiryId: string) {
+    const enquiry = await this.prisma.enquiry.findFirst({
+      where: { id: enquiryId, instituteId: t.instituteId }, select: { id: true },
+    });
+    if (!enquiry) throw new NotFoundException('Enquiry not found');
+    const rows = await this.prisma.enquiryFollowUp.findMany({
+      where: { instituteId: t.instituteId, enquiryId },
+      orderBy: { createdAt: 'desc' }, take: 100,
+    });
+    const ids = [...new Set(rows.map((r) => r.createdById).filter(Boolean))] as string[];
+    const users = ids.length
+      ? await this.prisma.user.findMany({ where: { id: { in: ids } }, select: { id: true, name: true } })
+      : [];
+    const byId = new Map(users.map((u) => [u.id, u.name]));
+    return rows.map((r) => ({ ...r, createdByName: r.createdById ? byId.get(r.createdById) ?? null : null }));
+  }
+
+  /**
+   * Log a follow-up conversation: history row + the enquiry's actionable
+   * followUpAt/assignee/status move together, reminder dedupe resets when
+   * a new date is set.
+   */
+  async addFollowUp(t: TenantContext, u: RequestUser, enquiryId: string, dto: FollowUpDto) {
+    if (!dto.note || dto.note.trim().length < 2) throw new BadRequestException('Write what happened in the follow-up');
+    const enquiry = await this.prisma.enquiry.findFirst({ where: { id: enquiryId, instituteId: t.instituteId } });
+    if (!enquiry) throw new NotFoundException('Enquiry not found');
+    if (enquiry.status === 'CONVERTED') throw new BadRequestException('This enquiry is already converted to an admission');
+    if (dto.status === EnquiryStatus.CONVERTED) {
+      throw new BadRequestException('Use the convert/admission flow to mark an enquiry converted');
+    }
+    await this.assertAssigneeInTenant(t.instituteId, dto.assignedToId);
+    const nextFollowUpAt = dto.nextFollowUpAt ? new Date(dto.nextFollowUpAt) : null;
+    const [log] = await this.prisma.$transaction([
+      this.prisma.enquiryFollowUp.create({
+        data: {
+          instituteId: t.instituteId, enquiryId, note: dto.note.trim(),
+          outcome: dto.outcome, nextFollowUpAt, createdById: u.id,
+        },
+      }),
+      this.prisma.enquiry.update({
+        where: { id: enquiryId },
+        data: {
+          followUpAt: nextFollowUpAt,
+          lastFollowUpReminderAt: null,
+          ...(dto.assignedToId ? { assignedToId: dto.assignedToId } : {}),
+          ...(dto.status ? { status: dto.status as any } : {}),
+          version: { increment: 1 },
+        },
+      }),
+    ]);
+    this.realtime.changed(t.instituteId, 'enquiries', 'updated', enquiryId);
+    await this.audit.log(t.instituteId, u.id, 'FOLLOW_UP', 'enquiry', enquiryId, {
+      name: enquiry.name, outcome: dto.outcome ?? null,
+      nextFollowUpAt: nextFollowUpAt?.toISOString() ?? null,
+    });
+    return log;
   }
 
   async create(t: TenantContext, u: RequestUser, dto: EnquiryDto) {
@@ -135,7 +291,7 @@ export class EnquiriesService {
       },
     });
     this.realtime.changed(t.instituteId, 'enquiries', 'created', e.id);
-    await this.audit.log(t.instituteId, u.id, 'CREATE', 'enquiry', e.id);
+    await this.audit.log(t.instituteId, u.id, 'CREATE', 'enquiry', e.id, { name: e.name, status: e.status, source: e.source });
     return e;
   }
 
@@ -171,7 +327,7 @@ export class EnquiriesService {
     }
     const e = await this.prisma.enquiry.findFirst({ where: { id, instituteId: t.instituteId } });
     this.realtime.changed(t.instituteId, 'enquiries', 'updated', id);
-    await this.audit.log(t.instituteId, u.id, 'UPDATE', 'enquiry', id);
+    await this.audit.log(t.instituteId, u.id, 'UPDATE', 'enquiry', id, { name: e?.name, status: e?.status, changedFields: Object.keys(data).filter((k) => (data as any)[k] !== undefined) });
     return e;
   }
 
@@ -185,7 +341,7 @@ export class EnquiriesService {
     }
     await this.prisma.enquiry.delete({ where: { id } });
     this.realtime.changed(t.instituteId, 'enquiries', 'deleted', id);
-    await this.audit.log(t.instituteId, u.id, 'DELETE', 'enquiry', id);
+    await this.audit.log(t.instituteId, u.id, 'DELETE', 'enquiry', id, { name: existing.name, status: existing.status });
     return { message: 'Enquiry deleted' };
   }
 
@@ -499,7 +655,7 @@ export class EnquiriesService {
     }
     this.realtime.changed(t.instituteId, 'students', 'created', result.student.id);
     if (enquiryId) this.realtime.changed(t.instituteId, 'enquiries', 'updated', enquiryId);
-    await this.audit.log(t.instituteId, actor.id, enquiryId ? 'CONVERT' : 'ADMIT', 'student', result.student.id);
+    await this.audit.log(t.instituteId, actor.id, enquiryId ? 'CONVERT' : 'ADMIT', 'student', result.student.id, { studentName: result.student.name });
     return {
       student: { id: result.student.id, name: result.student.name, email: result.student.email, phone: result.student.phone },
       membership: result.membership,
@@ -557,40 +713,67 @@ export class EnquiriesService {
     return { id: link.id, status: 'ACTIVE' };
   }
 
-  async students(t: TenantContext, user: RequestUser, search?: string, batchId?: string, limit?: string, offset?: string) {
-    // PERF-04: bounded pagination (limit honoured, hard cap 500).
-    const take = limit === undefined ? 500 : Math.min(Math.max(Number(limit) || 0, 1), 500);
-    const skip = Math.min(Math.max(Number(offset) || 0, 0), 100_000);
-    if (limit !== undefined && (!Number.isInteger(Number(limit)) || Number(limit) < 1)) {
-      throw new BadRequestException('limit must be a positive integer');
+  async students(t: TenantContext, user: RequestUser, search?: string, batchId?: string, limit?: string, offset?: string, q: ListQuery & { courseId?: string; status?: string } = {}) {
+    const paging = parsePaging({ ...q, limit, offset }, 500, 500);
+    const take = paging.take;
+    const skip = paging.skip;
+    if (q.status !== undefined && !['ACTIVE', 'INACTIVE'].includes(q.status)) {
+      throw new BadRequestException('status must be ACTIVE or INACTIVE');
     }
     const visible = await feeVisibleStudentIds(this.prisma, user, t);
     let studentIds: string[] | undefined = visible ?? undefined;
-    if (batchId) {
-      const enr = await this.prisma.enrollment.findMany({ where: { batchId, instituteId: t.instituteId } });
+    // PR7 item 4: teacher list = own-batch students only (feeVisible treats
+    // every staff role as unrestricted, which leaked all students+contacts).
+    if (t.role === Role.TEACHER) {
+      studentIds = (await visibleStudentIds(this.prisma, user, t)) ?? [];
+    }
+    if (batchId || q.courseId) {
+      const enr = await this.prisma.enrollment.findMany({
+        where: {
+          instituteId: t.instituteId,
+          ...(batchId ? { batchId } : {}),
+          ...(q.courseId ? { batch: { courseId: q.courseId } } : {}),
+        },
+      });
       const inBatch = enr.map((e) => e.studentId);
       studentIds = studentIds ? studentIds.filter((id) => inBatch.includes(id)) : inBatch;
     }
-    const term = search?.trim().slice(0, 100);
-    const members = await this.prisma.membership.findMany({
-      where: {
-        instituteId: t.instituteId, role: 'STUDENT', status: 'ACTIVE',
+    const term = searchTerm(search ?? q.search);
+    const orderBy = parseSort(q.sort, {
+      name: (dir) => ({ user: { name: dir } }),
+      createdAt: (dir) => ({ createdAt: dir }),
+      email: (dir) => ({ user: { email: dir } }),
+    }, { createdAt: 'asc' });
+    const memberWhere: any = {
+        instituteId: t.instituteId, role: 'STUDENT', status: (q.status ?? 'ACTIVE') as any,
         ...(studentIds ? { userId: { in: studentIds } } : {}),
         ...(term
           ? { user: { OR: [{ name: { contains: term, mode: 'insensitive' } }, { email: { contains: term, mode: 'insensitive' } }, { phone: { contains: term } }] } }
           : {}),
-      },
-      include: { user: true },
-      orderBy: { createdAt: 'asc' },
-      take, skip,
-    });
+    };
+    const [members, total] = await Promise.all([
+      this.prisma.membership.findMany({
+      where: memberWhere,
+      // PR7 item 9: select only displayed user fields (include:{user:true}
+      // loaded passwordHash/tokenVersion for up to 500 rows per cold load).
+      include: { user: { select: { id: true, name: true, email: true, phone: true, avatarUrl: true } } },
+      orderBy, take, skip,
+      }),
+      paging.paged ? this.prisma.membership.count({ where: memberWhere }) : Promise.resolve(0),
+    ]);
     const ids = members.map((m) => m.userId);
     const [enrollments, installments, parentLinks] = await Promise.all([
       this.prisma.enrollment.findMany({
         where: { instituteId: t.instituteId, studentId: { in: ids } },
         include: { batch: { select: { id: true, name: true, courseId: true, course: { select: { id: true, name: true } } } } },
       }),
-      this.prisma.feeInstallment.findMany({ where: { instituteId: t.instituteId, studentId: { in: ids } } }),
+      // Only the fields the summary math needs, not full installment rows.
+      t.role === Role.TEACHER
+        ? Promise.resolve([] as any[])
+        : this.prisma.feeInstallment.findMany({
+            where: { instituteId: t.instituteId, studentId: { in: ids } },
+            select: { studentId: true, amount: true, paidAmount: true, status: true, dueDate: true },
+          }),
       this.prisma.parentChild.findMany({ where: { instituteId: t.instituteId, childId: { in: ids } } }),
     ]);
     const parentUsers = parentLinks.length
@@ -600,7 +783,7 @@ export class EnquiriesService {
         })
       : [];
     const parentById = new Map(parentUsers.map((u) => [u.id, u]));
-    return members.map((m) => {
+    const mapped = members.map((m) => {
       const fees = installments.filter((f) => f.studentId === m.userId);
       const feeSummary = summarizeInstallments(fees);
       const myEnrollments = enrollments.filter((e) => e.studentId === m.userId);
@@ -626,20 +809,28 @@ export class EnquiriesService {
         parentLinkStatus: primaryParent?.linkStatus ?? null,
         parents,
         batches: myEnrollments.map((e) => e.batch),
-        feeTotal: fees.reduce((s, f) => s + f.amount, 0),
-        feePaid: fees.reduce((s, f) => s + f.paidAmount, 0),
-        // feeDue kept as the total remaining balance (incl. future
-        // installments); feeOutstanding is due + overdue only.
-        feeDue: feeSummary.totalRemaining,
-        feeOutstanding: feeSummary.outstanding,
-        feeTotalRemaining: feeSummary.totalRemaining,
+        // Teachers never see fee figures (fees API already excludes them).
+        ...(t.role === Role.TEACHER ? {} : {
+          feeTotal: fees.reduce((s, f) => s + f.amount, 0),
+          feePaid: fees.reduce((s, f) => s + f.paidAmount, 0),
+          // feeDue kept as the total remaining balance (incl. future
+          // installments); feeOutstanding is due + overdue only.
+          feeDue: feeSummary.totalRemaining,
+          feeOutstanding: feeSummary.outstanding,
+          feeTotalRemaining: feeSummary.totalRemaining,
+        }),
       };
     });
+    return pagedResult(mapped, total, paging);
   }
 
   async studentDetail(t: TenantContext, user: RequestUser, id: string) {
     const visible = await feeVisibleStudentIds(this.prisma, user, t);
     if (visible !== null && !visible.includes(id)) throw new NotFoundException('Student not found');
+    if (t.role === Role.TEACHER) {
+      const own = (await visibleStudentIds(this.prisma, user, t)) ?? [];
+      if (!own.includes(id)) throw new NotFoundException('Student not found');
+    }
     const member = await this.prisma.membership.findFirst({
       where: { instituteId: t.instituteId, userId: id, role: 'STUDENT' }, include: { user: true },
     });
@@ -668,21 +859,26 @@ export class EnquiriesService {
       parentPhone: primaryParent?.phone ?? null,
       parentLinkStatus: primaryParent?.linkStatus ?? null,
       batches: enrollments.map((e) => e.batch),
-      installments: installments.map((f) => ({
-        ...f, balance: installmentBalance(f), status: deriveInstallmentStatus(f),
-      })),
-      feeTotal: installments.reduce((s, f) => s + f.amount, 0),
-      feePaid: installments.reduce((s, f) => s + f.paidAmount, 0),
-      feeDue: summarizeInstallments(installments).totalRemaining,
-      feeOutstanding: summarizeInstallments(installments).outstanding,
-      feeTotalRemaining: summarizeInstallments(installments).totalRemaining,
+      ...(t.role === Role.TEACHER ? {} : {
+        installments: installments.map((f) => ({
+          ...f, balance: installmentBalance(f), status: deriveInstallmentStatus(f),
+        })),
+        feeTotal: installments.reduce((s, f) => s + f.amount, 0),
+        feePaid: installments.reduce((s, f) => s + f.paidAmount, 0),
+        feeDue: summarizeInstallments(installments).totalRemaining,
+        feeOutstanding: summarizeInstallments(installments).outstanding,
+        feeTotalRemaining: summarizeInstallments(installments).totalRemaining,
+      }),
       parents: parentRows,
-      attendance: {
-        total: attendance.length,
-        present: attendance.filter((a) => a.status !== 'ABSENT').length,
-        // No records = no data (null), never a fake 100% (PR6 item 5).
-        percentage: attendancePercentage(attendance.length, attendance.filter((a) => a.status !== 'ABSENT').length),
-      },
+      attendance: (() => {
+        const c = summarizeAttendance(attendance);
+        return {
+          total: c.total, present: c.present, absent: c.absent,
+          leave: c.leave, holiday: c.holiday,
+          // No countable records = no data (null), never a fake 100%.
+          percentage: c.percentage,
+        };
+      })(),
     };
     // Receptionist: basic only, no marks detail.
     if (t.role !== Role.RECEPTIONIST) {
@@ -713,14 +909,55 @@ export class EnquiriesService {
       if (!ok) throw new BadRequestException('avatarUrl must be a valid http(s) URL');
     }
     assertPhone(dto.phone);
+    if (dto.toBatchId) {
+      const target = await this.prisma.batch.findFirst({
+        where: { id: dto.toBatchId, instituteId: t.instituteId },
+      });
+      if (!target) throw new NotFoundException('Batch not found');
+      if (!target.isActive) throw new BadRequestException('Cannot transfer a student into an inactive batch');
+      const enrolledCount = await this.prisma.enrollment.count({
+        where: { instituteId: t.instituteId, batchId: dto.toBatchId },
+      });
+      const already = await this.prisma.enrollment.findFirst({
+        where: { instituteId: t.instituteId, batchId: dto.toBatchId, studentId: id },
+      });
+      if (!already && enrolledCount >= target.capacity) {
+        throw new BadRequestException(`Batch ${target.name} is full (${target.capacity} students)`);
+      }
+      await this.prisma.$transaction(async (tx) => {
+        await tx.enrollment.deleteMany({
+          where: {
+            instituteId: t.instituteId, studentId: id,
+            ...(dto.fromBatchId ? { batchId: dto.fromBatchId } : {}),
+          },
+        });
+        await tx.enrollment.upsert({
+          where: { batchId_studentId: { batchId: dto.toBatchId!, studentId: id } },
+          create: { instituteId: t.instituteId, batchId: dto.toBatchId!, studentId: id },
+          update: {},
+        });
+      });
+      await this.audit.log(t.instituteId, actor.id, 'TRANSFER', 'student', id, {
+        fromBatchId: dto.fromBatchId ?? null, toBatchId: dto.toBatchId,
+      });
+    }
+    if (dto.status && dto.status !== member.status) {
+      await this.prisma.membership.update({ where: { id: member.id }, data: { status: dto.status as any } });
+      if (dto.status === 'INACTIVE') {
+        await this.realtime.evictFromInstitute(id, t.instituteId).catch(() => undefined);
+      } else {
+        await this.realtime.syncUserRooms(id).catch(() => undefined);
+      }
+      await this.audit.log(t.instituteId, actor.id, dto.status === 'INACTIVE' ? 'DEACTIVATE' : 'REACTIVATE', 'student', id, { studentId: id });
+    }
     const data: any = {};
     if (dto.name !== undefined) data.name = dto.name;
     if (dto.phone !== undefined) data.phone = dto.phone;
     if (dto.avatarUrl !== undefined) data.avatarUrl = dto.avatarUrl || null;
     const user = await this.prisma.user.update({ where: { id }, data });
     this.realtime.changed(t.instituteId, 'students', 'updated', id);
-    await this.audit.log(t.instituteId, actor.id, 'UPDATE', 'student', id);
-    return { id: user.id, name: user.name, email: user.email, phone: user.phone, avatarUrl: user.avatarUrl };
+    await this.audit.log(t.instituteId, actor.id, 'UPDATE', 'student', id, { studentName: user.name, changedFields: Object.keys(data) });
+    return { id: user.id, name: user.name, email: user.email, phone: user.phone, avatarUrl: user.avatarUrl, status: dto.status ?? member.status };
   }
 }
 
@@ -730,10 +967,18 @@ export class EnquiriesService {
 export class EnquiriesController {
   constructor(private svc: EnquiriesService) {}
   @Roles(Role.OWNER, Role.ADMIN, Role.RECEPTIONIST) @Get('enquiries')
-  list(@Tenant() t: TenantContext, @Query('status') s?: string) { return this.svc.list(t, s); }
+  list(@Tenant() t: TenantContext, @Query('status') s?: string, @Query() q?: any) { return this.svc.list(t, s, q ?? {}); }
   @Throttle({ default: { limit: 60, ttl: 60_000 } })
   @Roles(Role.OWNER, Role.ADMIN, Role.RECEPTIONIST) @Post('enquiries')
   create(@Tenant() t: TenantContext, @CurrentUser() u: RequestUser, @Body() d: EnquiryDto) { return this.svc.create(t, u, d); }
+  @Roles(Role.OWNER, Role.ADMIN, Role.RECEPTIONIST) @Get('enquiries/assignees')
+  assignees(@Tenant() t: TenantContext) { return this.svc.assignees(t); }
+  @Roles(Role.OWNER, Role.ADMIN, Role.RECEPTIONIST) @Get('enquiries/follow-ups/due')
+  dueFollowUps(@Tenant() t: TenantContext) { return this.svc.dueFollowUps(t); }
+  @Roles(Role.OWNER, Role.ADMIN, Role.RECEPTIONIST) @Get('enquiries/:id/follow-ups')
+  listFollowUps(@Tenant() t: TenantContext, @Param('id') id: string) { return this.svc.listFollowUps(t, id); }
+  @Roles(Role.OWNER, Role.ADMIN, Role.RECEPTIONIST) @Post('enquiries/:id/follow-ups')
+  addFollowUp(@Tenant() t: TenantContext, @CurrentUser() u: RequestUser, @Param('id') id: string, @Body() d: FollowUpDto) { return this.svc.addFollowUp(t, u, id, d); }
   @Roles(Role.OWNER, Role.ADMIN, Role.RECEPTIONIST) @Patch('enquiries/:id')
   update(@Tenant() t: TenantContext, @CurrentUser() u: RequestUser, @Param('id') id: string, @Body() d: EnquiryDto) { return this.svc.update(t, u, id, d); }
   // DELETE route was missing entirely (PR5 item 2): the frontend called it
@@ -744,7 +989,7 @@ export class EnquiriesController {
   @Roles(Role.OWNER, Role.ADMIN, Role.RECEPTIONIST) @Post('enquiries/:id/convert')
   convert(@Tenant() t: TenantContext, @CurrentUser() u: RequestUser, @Param('id') id: string, @Body() d: AdmissionDto) { return this.svc.admit(t, u, d, id); }
 
-  @Get('students') students(@Tenant() t: TenantContext, @CurrentUser() u: RequestUser, @Query('search') s?: string, @Query('batchId') b?: string, @Query('limit') l?: string, @Query('offset') o?: string) { return this.svc.students(t, u, s, b, l, o); }
+  @Get('students') students(@Tenant() t: TenantContext, @CurrentUser() u: RequestUser, @Query('search') s?: string, @Query('batchId') b?: string, @Query('limit') l?: string, @Query('offset') o?: string, @Query() q?: any) { return this.svc.students(t, u, s, b, l, o, q ?? {}); }
   @Get('students/:id') student(@Tenant() t: TenantContext, @CurrentUser() u: RequestUser, @Param('id') id: string) { return this.svc.studentDetail(t, u, id); }
   @Roles(Role.OWNER, Role.ADMIN, Role.RECEPTIONIST) @Patch('students/:id')
   updateStudent(@Tenant() t: TenantContext, @CurrentUser() u: RequestUser, @Param('id') id: string, @Body() d: UpdateStudentDto) { return this.svc.updateStudent(t, u, id, d); }

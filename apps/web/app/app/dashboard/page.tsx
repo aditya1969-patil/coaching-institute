@@ -46,7 +46,7 @@ export default async function DashboardPage() {
       isAdmin || isReception || isStudentOrParent ? serverFetch<unknown>("/fees/dues", auth) : null,
       isAdmin || isReception ? serverFetch<unknown>("/enquiries", auth) : null,
       isAdmin || isTeacher ? serverFetch<Rec>("/attendance/summary", auth) : null,
-      effectiveRole === "STUDENT" ? serverFetch<unknown>("/tests/available", auth) : null,
+      isStudentOrParent ? serverFetch<unknown>("/tests/available", auth) : null,
       serverFetch<unknown>("/notifications", auth),
     ]);
 

@@ -1,9 +1,10 @@
 "use client";
 import * as React from "react";
 import { toast } from "sonner";
-import { Award, BadgeCheck, Plus, Printer, Search } from "lucide-react";
+import { Award, BadgeCheck, Ban, Plus, Printer, Search } from "lucide-react";
 import {
-  EmptyState, ErrorState, Field, LoadingCards, PageHeader, SearchInput, SelectField,
+  ConfirmDialog, EmptyState, ErrorState, Field, LoadingCards, PageHeader, SearchInput,
+  SelectField, SortSelect,
 } from "@/components/common";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -13,12 +14,14 @@ import { Input } from "@/components/ui/input";
 import { api } from "@/lib/api";
 import { useApiMutation, useList } from "@/lib/hooks";
 import { useRole } from "@/lib/store";
+import { ALL_CHILDREN, ChildSwitcher, useParentChildren } from "@/components/child-switcher";
 import { fmtDate } from "@/lib/utils";
 
 interface Certificate {
-  id: string; certificateNo?: string | null; issuedAt?: string; createdAt?: string;
+  id: string; studentId?: string; certificateNo?: string | null; issuedAt?: string; createdAt?: string;
   student?: { name?: string; user?: { name: string } }; studentName?: string;
-  course?: { name: string } | null; institute?: { name: string } | null;
+  course?: { id?: string; name: string } | null; institute?: { name: string } | null;
+  revokedAt?: string | null; revokeReason?: string | null; revoked?: boolean; genuine?: boolean;
 }
 interface Student { id: string; name?: string; email?: string; user?: { name: string; email: string }; courses?: Course[]; course?: Course | null }
 interface Course { id: string; name: string }
@@ -28,15 +31,39 @@ const certName = (c: Certificate) => c.student?.user?.name ?? c.student?.name ??
 export default function CertificatesPage() {
   const role = useRole();
   const canIssue = role === "OWNER" || role === "ADMIN" || role === "TEACHER";
+  const isParent = role === "PARENT";
+  const [childId, setChildId] = React.useState(ALL_CHILDREN);
+  const { children } = useParentChildren();
   const [issueOpen, setIssueOpen] = React.useState(false);
   const [verifyId, setVerifyId] = React.useState("");
   const [verified, setVerified] = React.useState<Certificate | null>(null);
   const [verifying, setVerifying] = React.useState(false);
   const [viewing, setViewing] = React.useState<Certificate | null>(null);
+  const [revoking, setRevoking] = React.useState<Certificate | null>(null);
+  const [search, setSearch] = React.useState("");
+  const [statusFilter, setStatusFilter] = React.useState("ALL");
+  const [courseFilter, setCourseFilter] = React.useState("ALL");
+  const [sort, setSort] = React.useState("issuedAt:desc");
+  const canRevoke = role === "OWNER" || role === "ADMIN";
 
-  const mine = useList<Certificate>(["certificates", "mine"], "/certificates/mine", !canIssue);
-  const all = useList<Certificate>(["certificates"], "/certificates", canIssue);
+  const listParams = new URLSearchParams({
+    ...(search ? { search } : {}),
+    ...(statusFilter !== "ALL" ? { status: statusFilter } : {}),
+    ...(courseFilter !== "ALL" ? { courseId: courseFilter } : {}),
+    sort,
+  });
+  const mine = useList<Certificate>(
+    ["certificates", "mine", search, statusFilter, courseFilter, sort],
+    `/certificates/mine?${listParams.toString()}`, !canIssue);
+  const all = useList<Certificate>(
+    ["certificates", search, statusFilter, courseFilter, sort],
+    `/certificates?${listParams.toString()}`, canIssue);
   const list = canIssue ? all : mine;
+  const courses = useList<Course>(["courses", "all"], "/courses", canIssue);
+  const revoke = useApiMutation(
+    (id: string) => api(`/certificates/${id}/revoke`, { method: "PATCH", body: {} }),
+    { invalidate: [["certificates"]], success: "Certificate revoked — verification now shows it as revoked" },
+  );
 
   async function verify() {
     if (!verifyId.trim()) return toast.error("Paste a certificate ID to verify");
@@ -47,7 +74,8 @@ export default function CertificatesPage() {
     try {
       const cert = await api<Certificate>(`/certificates/${encodeURIComponent(verifyId.trim())}`);
       setVerified(cert);
-      toast.success("Certificate is genuine");
+      if (cert.revoked) toast.error("This certificate has been revoked");
+      else toast.success("Certificate is genuine");
     } catch {
       setVerified(null);
       toast.error("No certificate found with that ID");
@@ -58,7 +86,7 @@ export default function CertificatesPage() {
 
   return (
     <div>
-      <PageHeader title="Certificates" description={canIssue ? "Issue course-completion certificates and verify any certificate ID." : "Your course-completion certificates."}
+      <PageHeader title="Certificates" description={canIssue ? "Issue course-completion certificates and verify any certificate ID." : isParent ? "Your child's course-completion certificates." : "Your course-completion certificates."}
         action={canIssue ? <Button onClick={() => setIssueOpen(true)}><Plus /> Issue certificate</Button> : undefined} />
 
       <Card className="mb-6"><CardContent className="flex flex-wrap items-end gap-3 p-5">
@@ -69,23 +97,52 @@ export default function CertificatesPage() {
         </div>
         <Button variant="outline" onClick={verify} loading={verifying}><Search /> Verify</Button>
         {verified ? (
-          <p className="flex w-full items-center gap-2 rounded-lg bg-success/10 p-3 text-sm font-medium text-success">
-            <BadgeCheck className="h-5 w-5" />
-            Genuine — {certName(verified)} completed {verified.course?.name ?? "the course"}
-            {verified.issuedAt || verified.createdAt ? ` on ${fmtDate(verified.issuedAt ?? verified.createdAt)}` : ""}.
-          </p>
+          verified.revoked ? (
+            <p className="flex w-full items-center gap-2 rounded-lg bg-destructive/10 p-3 text-sm font-medium text-destructive">
+              <Ban className="h-5 w-5" />
+              Revoked — this certificate was issued to {certName(verified)} but has been revoked by the institute
+              {verified.revokedAt ? ` on ${fmtDate(verified.revokedAt)}` : ""}. It is no longer valid.
+            </p>
+          ) : (
+            <p className="flex w-full items-center gap-2 rounded-lg bg-success/10 p-3 text-sm font-medium text-success">
+              <BadgeCheck className="h-5 w-5" />
+              Genuine — {certName(verified)} completed {verified.course?.name ?? "the course"}
+              {verified.issuedAt || verified.createdAt ? ` on ${fmtDate(verified.issuedAt ?? verified.createdAt)}` : ""}.
+            </p>
+          )
         ) : null}
       </CardContent></Card>
 
+      {isParent ? <div className="mb-4"><ChildSwitcher value={childId} onChange={setChildId} kids={children} /></div> : null}
+      <div className="mb-4 flex flex-wrap items-center gap-3">
+        <SearchInput value={search} onChange={setSearch} placeholder="Search student, course, certificate no…" />
+        <div className="w-40">
+          <SelectField value={statusFilter} onChange={setStatusFilter} placeholder="All certificates"
+            options={[{ value: "ALL", label: "All certificates" }, { value: "ACTIVE", label: "Active" }, { value: "REVOKED", label: "Revoked" }]} />
+        </div>
+        {canIssue ? (
+          <div className="w-48">
+            <SelectField value={courseFilter} onChange={setCourseFilter} placeholder="All courses"
+              options={[{ value: "ALL", label: "All courses" }, ...(courses.data ?? []).map((c) => ({ value: c.id, label: c.name }))]} />
+          </div>
+        ) : null}
+        <div className="w-44">
+          <SortSelect value={sort} onChange={setSort} options={[
+            { value: "issuedAt:desc", label: "Newest first" },
+            { value: "issuedAt:asc", label: "Oldest first" },
+          ]} />
+        </div>
+        <Badge variant="secondary">{(list.data ?? []).length} certificates</Badge>
+      </div>
       {list.isLoading ? <LoadingCards />
       : list.isError ? <ErrorState message={(list.error as Error)?.message} onRetry={() => list.refetch()} />
       : (list.data ?? []).length === 0 ? (
         <EmptyState title="No certificates yet"
-          description={canIssue ? "Issue a certificate when a student completes a course." : "Certificates appear here when your institute issues them."}
+          description={canIssue ? "Issue a certificate when a student completes a course." : isParent ? "Certificates appear here when the institute issues them for your child." : "Certificates appear here when your institute issues them."}
           action={canIssue ? <Button onClick={() => setIssueOpen(true)}><Plus /> Issue certificate</Button> : undefined} />
       ) : (
         <div className="grid gap-5 md:grid-cols-2 xl:grid-cols-3">
-          {(list.data ?? []).map((c) => (
+          {(list.data ?? []).filter((c) => !isParent || childId === ALL_CHILDREN || c.studentId === childId).map((c) => (
             <Card key={c.id} className="border-gold/50">
               <CardContent className="p-6 text-center">
                 <span className="mx-auto flex h-14 w-14 items-center justify-center rounded-full bg-accent text-accent-foreground">
@@ -97,8 +154,19 @@ export default function CertificatesPage() {
                 <div className="mt-3 flex flex-wrap justify-center gap-1.5">
                   <Badge variant="gold">{c.certificateNo ?? c.id.slice(0, 8)}</Badge>
                   {(c.issuedAt || c.createdAt) ? <Badge variant="secondary">{fmtDate(c.issuedAt ?? c.createdAt)}</Badge> : null}
+                  {c.revokedAt ? <Badge variant="destructive">Revoked</Badge> : null}
                 </div>
-                <Button size="sm" variant="outline" className="mt-4" onClick={() => setViewing(c)}>View &amp; print</Button>
+                {c.revokedAt && c.revokeReason ? (
+                  <p className="mt-2 text-xs text-destructive">Revoked: {c.revokeReason}</p>
+                ) : null}
+                <div className="mt-4 flex justify-center gap-2">
+                  <Button size="sm" variant="outline" onClick={() => setViewing(c)}>View &amp; print</Button>
+                  {canRevoke && !c.revokedAt ? (
+                    <Button size="sm" variant="ghost" onClick={() => setRevoking(c)}>
+                      <Ban /> Revoke
+                    </Button>
+                  ) : null}
+                </div>
               </CardContent>
             </Card>
           ))}
@@ -106,6 +174,15 @@ export default function CertificatesPage() {
       )}
 
       <IssueDialog open={issueOpen} onOpenChange={setIssueOpen} />
+      <ConfirmDialog open={Boolean(revoking)} onOpenChange={(o) => !o && setRevoking(null)}
+        title={`Revoke certificate of ${revoking ? certName(revoking) : ""}?`}
+        description="The certificate stays on record but public verification will show it as revoked. This cannot be undone — issue a fresh certificate if needed."
+        confirmLabel="Revoke certificate" loading={revoke.isPending}
+        onConfirm={() => {
+          if (!revoking) return;
+          const target = revoking;
+          revoke.mutate(target.id, { onSuccess: () => setRevoking(null) });
+        }} />
       {viewing ? (
         <Dialog open onOpenChange={(o) => !o && setViewing(null)}>
           <DialogContent className="max-w-2xl">

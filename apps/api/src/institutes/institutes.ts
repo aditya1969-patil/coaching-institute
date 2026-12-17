@@ -2,7 +2,7 @@ import {
   Body, Controller, Get, HttpException, HttpStatus, Injectable, NotFoundException, Param, Patch, Post,
 } from '@nestjs/common';
 import { ApiBearerAuth, ApiTags } from '@nestjs/swagger';
-import { IsEmail, IsOptional, IsString, Matches, MaxLength, MinLength } from 'class-validator';
+import { IsBoolean, IsEmail, IsOptional, IsString, Matches, MaxLength, MinLength } from 'class-validator';
 import { Throttle } from '@nestjs/throttler';
 import { Role } from '@coaching/shared';
 import { PrismaService } from '../prisma/prisma.service';
@@ -30,6 +30,7 @@ export class UpdateInstituteDto {
   @IsOptional() @Trim() @Matches(/^#[0-9a-fA-F]{6}$/, { message: 'secondaryColor must be a hex color like #d4a017' }) secondaryColor?: string;
   @IsOptional() @Trim() @IsString() @MaxLength(160) tagline?: string;
   @IsOptional() @Trim() @IsString() @MaxLength(300) address?: string;
+  @IsOptional() @IsBoolean() homeworkRemindersEnabled?: boolean;
 }
 export class PublicEnquiryDto {
   @TrimCollapse() @IsString() @MinLength(2) @MaxLength(100) @Matches(NAME_REGEX, { message: 'name contains invalid characters' }) name!: string;
@@ -83,7 +84,7 @@ export class InstitutesService {
           await tx.membership.create({ data: { userId: user.id, instituteId: inst.id, role: 'OWNER' } });
           return inst;
         });
-        await this.audit.log(institute.id, user.id, 'CREATE', 'institute', institute.id);
+        await this.audit.log(institute.id, user.id, 'CREATE', 'institute', institute.id, { name: institute.name });
         return institute;
       } catch (e: any) {
         if (e instanceof HttpException) throw e;
@@ -121,7 +122,7 @@ export class InstitutesService {
   async update(tenant: TenantContext, user: RequestUser, dto: UpdateInstituteDto) {
     const inst = await this.prisma.institute.update({ where: { id: tenant.instituteId }, data: dto });
     this.realtime.changed(tenant.instituteId, 'institute', 'updated', inst.id);
-    await this.audit.log(tenant.instituteId, user.id, 'UPDATE', 'institute', inst.id);
+    await this.audit.log(tenant.instituteId, user.id, 'UPDATE', 'institute', inst.id, { name: inst.name, changedFields: Object.keys(dto) });
     return inst;
   }
 

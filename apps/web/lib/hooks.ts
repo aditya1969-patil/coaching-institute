@@ -88,3 +88,20 @@ export function deleteWithUndo(opts: {
     action: { label: "Undo", onClick: () => { cancelled = true; clearTimeout(timer); toast.success("Delete cancelled"); } },
   });
 }
+
+export interface PagedResult<T> { data: T[]; total: number; page: number; pageSize: number }
+
+/** Server-paginated list (?page=&pageSize= -> {data,total,page,pageSize}). */
+export function usePagedList<T>(key: QueryKey, path: string, enabled = true) {
+  const instituteId = useAuth((s) => s.activeInstituteId);
+  return useQuery({
+    queryKey: [...key, instituteId],
+    queryFn: async (): Promise<PagedResult<T>> => {
+      const raw = await api<PagedResult<T> | T[]>(path);
+      if (Array.isArray(raw)) return { data: raw, total: raw.length, page: 1, pageSize: raw.length || 20 };
+      return { data: raw.data ?? [], total: raw.total ?? 0, page: raw.page ?? 1, pageSize: raw.pageSize ?? 20 };
+    },
+    enabled,
+    placeholderData: (prev) => prev,
+  });
+}

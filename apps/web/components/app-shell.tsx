@@ -5,7 +5,7 @@ import { usePathname, useRouter } from "next/navigation";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { toast } from "sonner";
 import {
-  Award, BarChart3, Bell, BookOpen, Building2, CalendarCheck, CalendarDays, CheckCheck,
+  Award, BarChart3, Bell, BookOpen, Briefcase, Building2, CalendarCheck, CalendarDays, CheckCheck,
   ChevronDown, ClipboardList, CreditCard, FileQuestion, GraduationCap, HelpCircle,
   LayoutDashboard, LogOut, Megaphone, Menu, NotebookPen, ScrollText, Search, Settings,
   ShieldCheck, UserCircle, Users, UserCheck, Wallet, DoorOpen, Layers, Crown, Loader2,
@@ -28,6 +28,9 @@ import type { Membership, Role, User } from "@/lib/types";
 interface NavItem { href: string; label: string; icon: React.ElementType; roles: Role[] | "ALL" | "SUPER" }
 const ADMIN: Role[] = ["OWNER", "ADMIN"];
 const STAFF: Role[] = ["OWNER", "ADMIN", "RECEPTIONIST", "TEACHER"];
+// PR7: academics without the receptionist (tests/materials/homework/doubts/
+// certificates are not front-desk work; backend enforces the same).
+const ACADEMICS: Role[] = ["OWNER", "ADMIN", "TEACHER", "STUDENT", "PARENT"];
 const NAV: { section: string; items: NavItem[] }[] = [
   { section: "Overview", items: [
     { href: "/app/dashboard", label: "Dashboard", icon: LayoutDashboard, roles: "ALL" },
@@ -41,19 +44,20 @@ const NAV: { section: string; items: NavItem[] }[] = [
     { href: "/app/members", label: "Members & Staff", icon: Users, roles: ADMIN },
   ]},
   { section: "Academics", items: [
-    { href: "/app/courses", label: "Courses", icon: BookOpen, roles: STAFF },
+    { href: "/app/courses", label: "Courses", icon: BookOpen, roles: "ALL" },
     { href: "/app/batches", label: "Batches", icon: Layers, roles: STAFF },
     { href: "/app/timetable", label: "Timetable", icon: CalendarDays, roles: "ALL" },
     { href: "/app/attendance", label: "Attendance", icon: CalendarCheck, roles: "ALL" },
-    { href: "/app/tests", label: "Tests", icon: FileQuestion, roles: "ALL" },
-    { href: "/app/materials", label: "Study Material", icon: NotebookPen, roles: "ALL" },
-    { href: "/app/homework", label: "Homework", icon: ClipboardList, roles: ["OWNER", "ADMIN", "TEACHER", "STUDENT", "PARENT"] },
-    { href: "/app/doubts", label: "Doubt Desk", icon: HelpCircle, roles: ["OWNER", "ADMIN", "TEACHER", "STUDENT", "PARENT"] },
-    { href: "/app/certificates", label: "Certificates", icon: Award, roles: ["OWNER", "ADMIN", "TEACHER", "STUDENT", "PARENT"] },
+    { href: "/app/tests", label: "Tests", icon: FileQuestion, roles: ACADEMICS },
+    { href: "/app/materials", label: "Study Material", icon: NotebookPen, roles: ACADEMICS },
+    { href: "/app/homework", label: "Homework", icon: ClipboardList, roles: ACADEMICS },
+    { href: "/app/doubts", label: "Doubt Desk", icon: HelpCircle, roles: ACADEMICS },
+    { href: "/app/certificates", label: "Certificates", icon: Award, roles: ACADEMICS },
   ]},
   { section: "Finance & Admin", items: [
     { href: "/app/fees", label: "Fees", icon: Wallet, roles: ["OWNER", "ADMIN", "RECEPTIONIST", "STUDENT", "PARENT"] },
-    { href: "/app/reports", label: "Reports", icon: BarChart3, roles: ADMIN },
+    { href: "/app/staff", label: "Staff & Payroll", icon: Briefcase, roles: STAFF },
+    { href: "/app/reports", label: "Reports", icon: BarChart3, roles: [...ADMIN, "RECEPTIONIST", "TEACHER"] },
     { href: "/app/audit", label: "Audit Log", icon: ScrollText, roles: ADMIN },
     { href: "/app/billing", label: "Plan & Billing", icon: CreditCard, roles: ADMIN },
     { href: "/app/settings", label: "Settings & Branding", icon: Settings, roles: ADMIN },

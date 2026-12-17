@@ -3,7 +3,7 @@ import * as React from "react";
 import { toast } from "sonner";
 import { ShieldAlert, Trash2, UserPlus } from "lucide-react";
 import {
-  ConfirmDialog, EmptyState, ErrorState, Field, LoadingRows, PageHeader, SearchInput, SelectField, StatusBadge,
+  ConfirmDialog, EmptyState, ErrorState, ExportButton, Field, LoadingRows, PageHeader, Pager, SearchInput, SelectField, SortSelect, StatusBadge,
 } from "@/components/common";
 import { Avatar, AvatarFallback } from "@/components/ui/avatar";
 import { Badge } from "@/components/ui/badge";
@@ -14,7 +14,7 @@ import { Input } from "@/components/ui/input";
 import { Switch } from "@/components/ui/switch";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { api } from "@/lib/api";
-import { useApiMutation, useList } from "@/lib/hooks";
+import { useApiMutation, usePagedList } from "@/lib/hooks";
 import { useActiveMembership, useAuth } from "@/lib/store";
 import { initials, titleCase } from "@/lib/utils";
 import type { Role } from "@/lib/types";
@@ -39,12 +39,26 @@ export default function MembersPage() {
     : ROLES.filter((r) => r !== "OWNER" && r !== "ADMIN");
   const [search, setSearch] = React.useState("");
   const [roleFilter, setRoleFilter] = React.useState("ALL");
+  const [statusFilter, setStatusFilter] = React.useState("ALL");
+  const [sort, setSort] = React.useState("createdAt:asc");
+  const [page, setPage] = React.useState(1);
+  // Reset to page 1 whenever filters change (render-time adjustment,
+  // the React-docs pattern — no effect, no cascading render).
+  const filterKey = [search, roleFilter, statusFilter, sort].join("|");
+  const [prevFilterKey, setPrevFilterKey] = React.useState(filterKey);
+  if (filterKey !== prevFilterKey) { setPrevFilterKey(filterKey); setPage(1); }
   const [inviteOpen, setInviteOpen] = React.useState(false);
   const [removing, setRemoving] = React.useState<Member | null>(null);
 
-  const members = useList<Member>(
-    ["members", roleFilter],
-    roleFilter === "ALL" ? "/members" : `/members?role=${roleFilter}`,
+  const listParams = new URLSearchParams({
+    ...(search ? { search } : {}),
+    ...(roleFilter !== "ALL" ? { role: roleFilter } : {}),
+    ...(statusFilter !== "ALL" ? { status: statusFilter } : {}),
+    sort,
+  });
+  const members = usePagedList<Member>(
+    ["members", search, roleFilter, statusFilter, sort, page],
+    `/members?${listParams.toString()}&page=${page}&pageSize=20`,
   );
   const update = useApiMutation(
     (v: { id: string; body: Record<string, unknown> }) => api(`/members/${v.id}`, { method: "PATCH", body: v.body }),
@@ -55,8 +69,8 @@ export default function MembersPage() {
     { invalidate: [["members"]], success: "Member deactivated", onSuccess: () => setRemoving(null) },
   );
 
-  const rows = (members.data ?? []).filter((m) =>
-    `${mName(m)} ${mEmail(m)}`.toLowerCase().includes(search.toLowerCase()));
+  const rows = members.data?.data ?? [];
+  const total = members.data?.total ?? 0;
 
   return (
     <div>
@@ -64,11 +78,25 @@ export default function MembersPage() {
         action={<Button onClick={() => setInviteOpen(true)}><UserPlus /> Invite member</Button>} />
       <div className="mb-4 flex flex-wrap items-center gap-3">
         <SearchInput value={search} onChange={setSearch} />
-        <div className="w-52">
+        <div className="w-44">
           <SelectField value={roleFilter} onChange={setRoleFilter} placeholder="All roles"
             options={[{ value: "ALL", label: "All roles" }, ...ROLES.map((r) => ({ value: r, label: titleCase(r) }))]} />
         </div>
-        <Badge variant="secondary">{rows.length} members</Badge>
+        <div className="w-40">
+          <SelectField value={statusFilter} onChange={setStatusFilter} placeholder="All statuses"
+            options={[{ value: "ALL", label: "All statuses" }, { value: "ACTIVE", label: "Active" }, { value: "INACTIVE", label: "Inactive" }]} />
+        </div>
+        <div className="w-44">
+          <SortSelect value={sort} onChange={setSort} options={[
+            { value: "createdAt:asc", label: "Oldest first" },
+            { value: "createdAt:desc", label: "Newest first" },
+            { value: "name:asc", label: "Name A–Z" },
+            { value: "name:desc", label: "Name Z–A" },
+            { value: "role:asc", label: "Role" },
+          ]} />
+        </div>
+        <Badge variant="secondary">{total} members</Badge>
+        <ExportButton path={`/reports/export?type=members&${listParams.toString()}`} filename="members.csv" />
       </div>
 
       <p className="mb-4 flex items-start gap-2 rounded-xl border border-gold/50 bg-accent/50 p-3.5 text-sm">
@@ -128,6 +156,7 @@ export default function MembersPage() {
           </TableBody>
         </Table></CardContent></Card>
       )}
+      <Pager page={page} pageSize={20} total={total} onPage={setPage} />
 
       <InviteDialog open={inviteOpen} onOpenChange={setInviteOpen} grantableRoles={grantableRoles} />
       <ConfirmDialog open={Boolean(removing)} onOpenChange={(o) => !o && setRemoving(null)}
@@ -157,7 +186,7 @@ function InviteDialog({ open, onOpenChange, grantableRoles }: { open: boolean; o
       <DialogContent>
         <DialogHeader>
           <DialogTitle>Invite member</DialogTitle>
-          <DialogDescription>Creates their login with a temporary password sent by email (shown in the API terminal locally).</DialogDescription>
+          <DialogDescription>Creates their login and emails them a temporary password to sign in and change.</DialogDescription>
         </DialogHeader>
         <form method="post" className="space-y-4" onSubmit={(e) => {
           e.preventDefault();
