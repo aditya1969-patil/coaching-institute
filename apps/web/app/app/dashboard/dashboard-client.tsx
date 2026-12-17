@@ -120,9 +120,12 @@ export function DashboardClient({
   const admissionChart = admissions.map((c) => ({ month: str(c.month ?? c.label), admissions: num(c.count ?? c.admissions) }));
   const feeSplit = [
     { name: "Collected", value: num(o.totalCollected ?? o.collections) },
-    { name: "Due", value: num(o.totalDues ?? o.dues) },
+    { name: "Outstanding", value: num(o.totalDues ?? o.dues) },
   ].filter((x) => x.value > 0);
-  const duesTotal = (dues.data ?? []).reduce((s, d) => s + num(d.amount ?? d.balance ?? d.dueAmount), 0);
+  // Outstanding = unpaid balance (amount - paidAmount) of due/overdue
+  // instalments only; /fees/dues already excludes future instalments.
+  // Never sum `amount` here: that ignores partial payments.
+  const duesTotal = (dues.data ?? []).reduce((s, d) => s + num(d.balance ?? d.dueAmount), 0);
   const newEnquiries = (enquiries.data ?? []).filter((e) => str(e.status).toUpperCase() === "NEW").length;
   const lowAttendance = asList<Rec>(attendanceSummary.data?.lowAttendance ?? []);
 
@@ -155,7 +158,7 @@ export function DashboardClient({
             <>
               <StatCard label="Total students" value={num(o.totalStudents ?? o.students) || "—"} icon={<GraduationCap />} sub="Current admissions" />
               <StatCard label="Collected" value={inr(num(o.totalCollected ?? o.collections))} icon={<IndianRupee />} sub="Fee collections" />
-              <StatCard label="Outstanding dues" value={inr(num(o.totalDues ?? o.dues) || duesTotal)} icon={<Wallet />} sub={`${(dues.data ?? []).length} instalments due`} />
+              <StatCard label="Outstanding dues" value={inr(o.totalDues !== undefined ? num(o.totalDues) : duesTotal)} icon={<Wallet />} sub={`${(dues.data ?? []).length} instalments due`} />
               <StatCard label="Attendance" value={(o.attendancePercent ?? o.attendancePercentage) !== undefined ? `${num(o.attendancePercent ?? o.attendancePercentage).toFixed(0)}%` : "—"} icon={<CalendarCheck />} sub="Overall average" />
             </>
           ) : null}
@@ -261,7 +264,7 @@ export function DashboardClient({
                       <p className="text-xs text-muted-foreground">Due {fmtDate(str(d.dueDate))}</p>
                     </div>
                     <div className="flex items-center gap-2">
-                      <span className="font-semibold">{inr(num(d.amount ?? d.balance))}</span>
+                      <span className="font-semibold">{inr(num(d.balance))}</span>
                       <StatusBadge status={str(d.status)} />
                     </div>
                   </li>

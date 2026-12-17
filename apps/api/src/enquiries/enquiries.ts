@@ -10,7 +10,10 @@ import {
   Matches, Max, MaxLength, Min, MinLength, ValidateNested,
 } from 'class-validator';
 import * as bcrypt from 'bcryptjs';
-import { EnquiryStatus, FREE_PLAN_STUDENT_CAP, Role } from '@coaching/shared';
+import {
+  deriveInstallmentStatus, EnquiryStatus, FREE_PLAN_STUDENT_CAP, installmentBalance, Role,
+  summarizeInstallments,
+} from '@coaching/shared';
 import { PrismaService } from '../prisma/prisma.service';
 import { CurrentUser, RequestUser, Roles, Tenant, TenantContext } from '../common/decorators';
 import { MailService } from '../core/mail.service';
@@ -370,7 +373,8 @@ export class EnquiriesService {
                 instituteId: t.instituteId, studentId: student.id, courseId,
                 amount: inst.amount, discount: discountRecorded ? 0 : discount,
                 dueDate: new Date(inst.dueDate),
-                status: new Date(inst.dueDate) < new Date() ? 'OVERDUE' : 'PENDING',
+                // Due today is PENDING (due), not OVERDUE.
+                status: deriveInstallmentStatus({ amount: inst.amount, paidAmount: 0, dueDate: inst.dueDate }),
               },
             }),
           );
@@ -548,13 +552,18 @@ export class EnquiriesService {
     ]);
     return members.map((m) => {
       const fees = installments.filter((f) => f.studentId === m.userId);
+      const feeSummary = summarizeInstallments(fees);
       return {
         id: m.userId, membershipId: m.id, name: m.user.name, email: m.user.email, phone: m.user.phone,
         avatarUrl: m.user.avatarUrl, role: m.role, status: m.status, joinedAt: m.createdAt,
         batches: enrollments.filter((e) => e.studentId === m.userId).map((e) => e.batch),
         feeTotal: fees.reduce((s, f) => s + f.amount, 0),
         feePaid: fees.reduce((s, f) => s + f.paidAmount, 0),
-        feeDue: fees.reduce((s, f) => s + Math.max(0, f.amount - f.paidAmount), 0),
+        // feeDue kept as the total remaining balance (incl. future
+        // installments); feeOutstanding is due + overdue only.
+        feeDue: feeSummary.totalRemaining,
+        feeOutstanding: feeSummary.outstanding,
+        feeTotalRemaining: feeSummary.totalRemaining,
       };
     });
   }
@@ -579,10 +588,15 @@ export class EnquiriesService {
     const base: any = {
       id: member.userId, membershipId: member.id, name: member.user.name, email: member.user.email,
       phone: member.user.phone, avatarUrl: member.user.avatarUrl, status: member.status, joinedAt: member.createdAt,
-      batches: enrollments.map((e) => e.batch), installments,
+      batches: enrollments.map((e) => e.batch),
+      installments: installments.map((f) => ({
+        ...f, balance: installmentBalance(f), status: deriveInstallmentStatus(f),
+      })),
       feeTotal: installments.reduce((s, f) => s + f.amount, 0),
       feePaid: installments.reduce((s, f) => s + f.paidAmount, 0),
-      feeDue: installments.reduce((s, f) => s + Math.max(0, f.amount - f.paidAmount), 0),
+      feeDue: summarizeInstallments(installments).totalRemaining,
+      feeOutstanding: summarizeInstallments(installments).outstanding,
+      feeTotalRemaining: summarizeInstallments(installments).totalRemaining,
       parents: parentUsers.map((p) => ({ ...p, linkStatus: linkStatus.get(p.id) ?? null })),
       attendance: {
         total: attendance.length,
