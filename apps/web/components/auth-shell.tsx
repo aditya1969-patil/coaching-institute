@@ -1,4 +1,5 @@
 import Link from "next/link";
+import { Loader2 } from "lucide-react";
 import { Logo } from "@/components/logo";
 import { ThemeToggle } from "@/components/theme-toggle";
 import { Card } from "@/components/ui/card";
@@ -21,5 +22,21 @@ export function AuthShell({ title, subtitle, children, footer }: {
         </Card>
       </main>
     </div>
+  );
+}
+
+/**
+ * Neutral state shown on /login and /register while an existing session is
+ * being restored: no form and no Google button to click until we know
+ * whether the visitor is already signed in.
+ */
+export function AuthSessionChecking({ title }: { title: string }) {
+  return (
+    <AuthShell title={title} subtitle="Checking your account…">
+      <div className="flex items-center justify-center gap-3 py-8" role="status" aria-busy="true">
+        <Loader2 className="h-6 w-6 animate-spin text-primary" />
+        <p className="text-sm text-muted-foreground">One moment…</p>
+      </div>
+    </AuthShell>
   );
 }

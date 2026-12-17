@@ -1,5 +1,4 @@
 import type { Metadata } from "next";
-import { redirect } from "next/navigation";
 import { asServerList, getServerSession, serverFetch } from "@/lib/server-api";
 import { DashboardClient, type DashboardInitialData } from "./dashboard-client";
 
@@ -15,7 +14,17 @@ type Rec = Record<string, unknown>;
 
 export default async function DashboardPage() {
   const session = await getServerSession();
-  if (!session) redirect("/login?next=/app/dashboard");
+  if (!session) {
+    // No SSR access cookie (lapsed, or anonymous). Do NOT redirect to
+    // /login here: the app layout renders SessionGate instead, which
+    // restores the session from the refresh cookie in place — a signed-in
+    // user hard-refreshing stays on the dashboard — and only sends truly
+    // anonymous visitors to /login. SessionGate does not render these
+    // children until restore succeeds, so no dashboard UI or data shows
+    // before login is confirmed; after restore, DashboardClient fetches
+    // client-side with the restored token (empty initialData).
+    return <DashboardClient initialData={{}} fetchedAt={0} />;
+  }
   const role = session.active?.role ?? null;
   const instituteId = session.active?.instituteId ?? null;
   const isAdmin = role === "OWNER" || role === "ADMIN";

@@ -97,3 +97,18 @@ export function useRole(): Role | null {
 
 export const isAdminRole = (r: Role | null) => r === "OWNER" || r === "ADMIN";
 export const isStaffRole = (r: Role | null) => r === "OWNER" || r === "ADMIN" || r === "RECEPTIONIST" || r === "TEACHER";
+
+/**
+ * Free plan = ONE owned institute. The API enforces this (402 on a second
+ * FREE create, SuperAdmin exempt); the UI uses the same rule to show an
+ * upgrade path instead of a create form that can only fail.
+ */
+export function freeOwnedMembership(
+  memberships: Membership[],
+  isSuperAdmin?: boolean,
+): Membership | null {
+  if (isSuperAdmin) return null;
+  return memberships.find(
+    (m) => m.role === "OWNER" && m.institute?.plan?.toUpperCase() === "FREE",
+  ) ?? null;
+}

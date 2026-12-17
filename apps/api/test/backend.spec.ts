@@ -15,6 +15,7 @@ import { sniffUpload } from '../src/operations/operations';
 import { secretProblem } from '../src/common/env';
 import { AuthService } from '../src/auth/auth.service';
 import { MembersService } from '../src/members/members';
+import { InstitutesService } from '../src/institutes/institutes';
 import { sha256 } from '../src/common/helpers';
 import { createHmac } from 'crypto';
 
@@ -444,5 +445,50 @@ describe('members Owner/Admin protection (PR1)', () => {
     const svc = membersSvc('ADMIN');
     await expect(svc.update(tenant(Role.OWNER), ownerActor, 'm-target', { role: Role.TEACHER }))
       .resolves.toMatchObject({ role: 'TEACHER' });
+  });
+});
+
+describe('one free institute per owner (PLAN-07)', () => {
+  const dto: any = { name: 'New Institute', city: 'Pune', phone: '9876543210', email: 'hi@new.dev' };
+  function institutesSvc(freeOwned: number) {
+    const tx: any = {
+      $executeRaw: vi.fn().mockResolvedValue(1),
+      institute: {
+        count: vi.fn().mockResolvedValue(freeOwned),
+        create: vi.fn().mockImplementation(({ data }: any) =>
+          Promise.resolve({ id: 'inst-new', plan: 'FREE', status: 'ACTIVE', ...data })),
+      },
+      membership: {
+        create: vi.fn().mockImplementation(({ data }: any) =>
+          Promise.resolve({ id: 'm-new', status: 'ACTIVE', ...data })),
+      },
+    };
+    const prisma: any = { $transaction: vi.fn(async (fn: any) => fn(tx)) };
+    const svc = new InstitutesService(prisma, notifications as any, realtime as any, audit as any);
+    return { svc, tx };
+  }
+
+  it('second FREE create by the same owner is rejected with 402', async () => {
+    const { svc, tx } = institutesSvc(1);
+    await expect(svc.create(user, dto)).rejects.toMatchObject({ status: 402 });
+    expect(tx.institute.count).toHaveBeenCalledWith({ where: { ownerId: user.id, plan: 'FREE' } });
+    expect(tx.institute.create).not.toHaveBeenCalled();
+    expect(tx.membership.create).not.toHaveBeenCalled();
+  });
+
+  it('owner whose institute is PRO (no FREE owned) can create another', async () => {
+    // The count only matches plan=FREE, so a PRO owner's count is 0.
+    const { svc, tx } = institutesSvc(0);
+    await expect(svc.create(user, dto)).resolves.toMatchObject({ id: 'inst-new', ownerId: user.id });
+    expect(tx.membership.create).toHaveBeenCalledWith({
+      data: { userId: user.id, instituteId: 'inst-new', role: 'OWNER' },
+    });
+  });
+
+  it('SuperAdmin is exempt from the free limit', async () => {
+    const { svc, tx } = institutesSvc(3);
+    const superAdmin: any = { ...user, id: 'super1', isSuperAdmin: true };
+    await expect(svc.create(superAdmin, dto)).resolves.toMatchObject({ id: 'inst-new' });
+    expect(tx.institute.create).toHaveBeenCalled();
   });
 });

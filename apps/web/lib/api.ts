@@ -168,6 +168,25 @@ export async function restoreSession(): Promise<MeResponse | null> {
 }
 
 /**
+ * restoreSession with ONE modest retry, for pages that would otherwise
+ * bounce the user to /login (onboarding, the /app gate, login/register
+ * checking state). A persisted user is evidence a session existed; a single
+ * failed restore on a cold-starting API (Render free tier) must not log a
+ * signed-in user out visually after a hard refresh — they stay on the
+ * current page. A truly expired/revoked session still returns null after
+ * the retry and the caller routes to /login as before. Without a persisted
+ * user there is no evidence of a session, so no retry: anonymous visitors
+ * are not delayed.
+ */
+export async function restoreSessionWithRetry(): Promise<MeResponse | null> {
+  const first = await restoreSession();
+  if (first) return first;
+  if (!useAuth.getState().user) return null;
+  await new Promise((resolve) => setTimeout(resolve, 1500));
+  return restoreSession();
+}
+
+/**
  * Finish Google sign-in: exchange the one-time code from the OAuth callback
  * redirect for a session, same-origin via the BFF (which stores the refresh
  * token in a first-party httpOnly cookie). The API's own cross-site cookie

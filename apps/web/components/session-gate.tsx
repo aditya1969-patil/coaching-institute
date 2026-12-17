@@ -3,7 +3,7 @@ import * as React from "react";
 import { usePathname, useRouter } from "next/navigation";
 import { Loader2 } from "lucide-react";
 import { AppShell } from "@/components/app-shell";
-import { restoreSession } from "@/lib/api";
+import { restoreSessionWithRetry } from "@/lib/api";
 import { useAuth } from "@/lib/store";
 import type { MeResponse } from "@/lib/types";
 
@@ -27,7 +27,12 @@ export function SessionGate({ children }: { children: React.ReactNode }) {
   React.useEffect(() => {
     let cancelled = false;
     void (async () => {
-      const restored = await restoreSession();
+      // One retry when a persisted user exists: a transient cold-start
+      // failure must not bounce a signed-in user to /login on hard
+      // refresh — they stay on the current page. The shell/children are
+      // not rendered until restore succeeds, so the dashboard never
+      // opens before login is confirmed.
+      const restored = await restoreSessionWithRetry();
       if (cancelled) return;
       if (!restored) {
         setFailed(true);
