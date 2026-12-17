@@ -92,7 +92,16 @@ export function useActiveMembership(): Membership | null {
 }
 
 export function useRole(): Role | null {
-  return useActiveMembership()?.role ?? null;
+  const membershipRole = useActiveMembership()?.role ?? null;
+  const isSuperAdmin = useAuth((s) => s.user?.isSuperAdmin);
+  const activeInstituteId = useAuth((s) => s.activeInstituteId);
+  // PR5 item 1: a Super Admin has no membership, so every page that gates on
+  // role saw null and hid its actions/data. Once they enter an institute,
+  // they act as that institute's admin — consistent with the backend, where
+  // RolesGuard already allows Super Admin on every role-gated endpoint.
+  // Without an entered institute the role stays null (platform view only).
+  if (!membershipRole && isSuperAdmin && activeInstituteId) return "ADMIN";
+  return membershipRole;
 }
 
 export const isAdminRole = (r: Role | null) => r === "OWNER" || r === "ADMIN";

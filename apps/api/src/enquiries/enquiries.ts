@@ -1,5 +1,5 @@
 import {
-  BadRequestException, Body, ConflictException, Controller, ForbiddenException, Get, HttpException,
+  BadRequestException, Body, ConflictException, Controller, Delete, ForbiddenException, Get, HttpException,
   HttpStatus, Injectable, NotFoundException, Param, Patch, Post, Query,
 } from '@nestjs/common';
 import { ApiBearerAuth, ApiTags } from '@nestjs/swagger';
@@ -173,6 +173,20 @@ export class EnquiriesService {
     this.realtime.changed(t.instituteId, 'enquiries', 'updated', id);
     await this.audit.log(t.instituteId, u.id, 'UPDATE', 'enquiry', id);
     return e;
+  }
+
+  async remove(t: TenantContext, u: RequestUser, id: string) {
+    const existing = await this.prisma.enquiry.findFirst({ where: { id, instituteId: t.instituteId } });
+    if (!existing) throw new NotFoundException('Enquiry not found');
+    // A converted enquiry has a student record behind it; it is history,
+    // not a lead to discard. (Matches the "cannot be moved back" rule.)
+    if (existing.status === 'CONVERTED') {
+      throw new BadRequestException('A converted enquiry cannot be deleted — it has an admission behind it');
+    }
+    await this.prisma.enquiry.delete({ where: { id } });
+    this.realtime.changed(t.instituteId, 'enquiries', 'deleted', id);
+    await this.audit.log(t.instituteId, u.id, 'DELETE', 'enquiry', id);
+    return { message: 'Enquiry deleted' };
   }
 
   /**
@@ -656,6 +670,10 @@ export class EnquiriesController {
   create(@Tenant() t: TenantContext, @CurrentUser() u: RequestUser, @Body() d: EnquiryDto) { return this.svc.create(t, u, d); }
   @Roles(Role.OWNER, Role.ADMIN, Role.RECEPTIONIST) @Patch('enquiries/:id')
   update(@Tenant() t: TenantContext, @CurrentUser() u: RequestUser, @Param('id') id: string, @Body() d: EnquiryDto) { return this.svc.update(t, u, id, d); }
+  // DELETE route was missing entirely (PR5 item 2): the frontend called it
+  // and Nest answered "Cannot DELETE /api/v1/enquiries/..." raw to the user.
+  @Roles(Role.OWNER, Role.ADMIN, Role.RECEPTIONIST) @Delete('enquiries/:id')
+  remove(@Tenant() t: TenantContext, @CurrentUser() u: RequestUser, @Param('id') id: string) { return this.svc.remove(t, u, id); }
   @Throttle({ default: { limit: 30, ttl: 60_000 } })
   @Roles(Role.OWNER, Role.ADMIN, Role.RECEPTIONIST) @Post('enquiries/:id/convert')
   convert(@Tenant() t: TenantContext, @CurrentUser() u: RequestUser, @Param('id') id: string, @Body() d: AdmissionDto) { return this.svc.admit(t, u, d, id); }

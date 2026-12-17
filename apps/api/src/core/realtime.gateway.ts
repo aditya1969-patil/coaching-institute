@@ -106,43 +106,66 @@ export class RealtimeGateway implements OnGatewayInit, OnGatewayConnection, OnGa
     this.realtime.server = server;
   }
 
-  /** Verify signature AND that the token version is still current (AUTH-16). */
-  private async authenticate(client: Socket): Promise<string | null> {
+  /**
+   * Verify signature AND that the token version is still current (AUTH-16).
+   * Never throws: a bad/expired token is an ordinary unauthenticated
+   * connection, not an error. Before this, verifyAsync's throw escaped into
+   * Nest's WsExceptionsHandler, which logs an "authorization error" on the
+   * server for every unauthenticated socket attempt (PR5 item 4).
+   */
+  private async authenticate(client: Socket): Promise<{ userId: string; tokenVersion: number } | null> {
     const token =
       (client.handshake.auth?.token as string) ||
       (client.handshake.headers.authorization?.replace('Bearer ', '') ?? '');
     if (!token) return null;
-    const payload = await this.jwt.verifyAsync(token, {
-      secret: requireSecret('JWT_ACCESS_SECRET'),
-    });
-    const user = await this.prisma.user.findUnique({
-      where: { id: payload.sub },
-      select: { id: true, tokenVersion: true, mustChangePassword: true },
-    });
-    if (!user || payload.tv !== user.tokenVersion || user.mustChangePassword) return null;
-    return user.id;
+    try {
+      const payload = await this.jwt.verifyAsync(token, {
+        secret: requireSecret('JWT_ACCESS_SECRET'),
+      });
+      const user = await this.prisma.user.findUnique({
+        where: { id: payload.sub },
+        select: { id: true, tokenVersion: true, mustChangePassword: true },
+      });
+      if (!user || payload.tv !== user.tokenVersion || user.mustChangePassword) return null;
+      return { userId: user.id, tokenVersion: user.tokenVersion };
+    } catch {
+      return null;
+    }
   }
 
   async handleConnection(client: Socket) {
     try {
-      const userId = await this.authenticate(client);
-      if (!userId) {
+      const auth = await this.authenticate(client);
+      if (!auth) {
+        // Silent disconnect: no exception, no server log spam. The client
+        // only connects when it holds a token (providers.tsx) and caps
+        // reconnection, so this is a stale/expired token, not a storm.
         client.disconnect(true);
         return;
       }
-      client.data.userId = userId;
-      await this.realtime.syncSocketRooms(client, userId);
+      client.data.userId = auth.userId;
+      // Token version captured at connect: the revalidate tick below must
+      // NOT re-verify the handshake token — an access token lives 1h, so a
+      // long-lived socket would be kicked every hour even though the user
+      // is still signed in (their client holds a refreshed token).
+      client.data.tokenVersion = auth.tokenVersion;
+      await this.realtime.syncSocketRooms(client, auth.userId);
       // Periodic re-validation: membership removal / logout / password reset
       // take effect on live sockets within a minute even without an event.
+      // Checks the DB user + captured tokenVersion, not the (now stale)
+      // handshake token.
       client.data.revalidate = setInterval(() => {
         void (async () => {
           try {
-            const still = await this.authenticate(client);
-            if (!still) {
+            const user = await this.prisma.user.findUnique({
+              where: { id: auth.userId },
+              select: { id: true, tokenVersion: true, mustChangePassword: true },
+            });
+            if (!user || user.tokenVersion !== client.data.tokenVersion || user.mustChangePassword) {
               client.disconnect(true);
               return;
             }
-            await this.realtime.syncSocketRooms(client, userId);
+            await this.realtime.syncSocketRooms(client, auth.userId);
           } catch {
             client.disconnect(true);
           }

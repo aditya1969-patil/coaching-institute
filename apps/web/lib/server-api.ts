@@ -85,7 +85,27 @@ export const getServerSession = cache(async (): Promise<ServerSession | null> =>
   if (!me?.user) return null;
   const memberships = me.memberships ?? [];
   const preferred = jar.get(INSTITUTE_COOKIE)?.value;
-  const active = memberships.find((m) => m.instituteId === preferred) ?? memberships[0] ?? null;
+  let active = memberships.find((m) => m.instituteId === preferred) ?? memberships[0] ?? null;
+  // Super Admin has no memberships, so the institute cookie alone must
+  // resolve the active institute (PR5 item 1): without this, SSR always
+  // seeded "No institute" and the shell never knew the chosen institute,
+  // even though the client had set the cookie. Validate the cookie against
+  // the API (a stale/foreign id falls back to no active institute).
+  if (!active && me.user.isSuperAdmin && preferred) {
+    const current = await serverFetch<{ id: string; name: string; slug: string; plan?: string; logoUrl?: string | null; primaryColor?: string | null }>(
+      "/institutes/current", { token, instituteId: preferred, timeoutMs: 15000 },
+    );
+    if (current?.id) {
+      active = {
+        instituteId: current.id,
+        role: "SUPER_ADMIN",
+        institute: {
+          id: current.id, name: current.name, slug: current.slug,
+          plan: current.plan, logoUrl: current.logoUrl ?? null, primaryColor: current.primaryColor ?? null,
+        },
+      };
+    }
+  }
   return { token, user: me.user, memberships, active };
 });
 
