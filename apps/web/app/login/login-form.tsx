@@ -50,7 +50,7 @@ export function LoginForm() {
       const raw = await api<AuthResponse>("/auth/login", { body: values, tenant: false });
       const data = withMustChangePassword(raw);
       await setAuth(data.accessToken ?? null, data.user, data.memberships ?? []);
-      toast.success(`Welcome back, ${data.user.name.split(" ")[0]}`);
+      // No Welcome popup on login (user rule): go straight to the workspace.
       router.push(postLoginPath(data, params.get("next")));
       router.refresh();
     } catch (e) {

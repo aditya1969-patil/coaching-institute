@@ -27,7 +27,8 @@ export function VerifyOtpForm() {
     try {
       const data = withMustChangePassword(await api<AuthResponse>("/auth/verify-otp", { body: { email, otp: otp.trim() }, tenant: false }));
       await setAuth(data.accessToken ?? null, data.user, data.memberships ?? []);
-      toast.success("Email verified");
+      // No welcome-style popup before the workspace renders (same class
+      // as the removed login Welcome toast); navigation is the feedback.
       router.push(postLoginPath(data));
     } catch (err) {
       toast.error(err instanceof ApiError ? err.message : "OTP verification failed");

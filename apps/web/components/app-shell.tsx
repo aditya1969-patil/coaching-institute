@@ -106,7 +106,7 @@ function NotificationsBell() {
   async function readAll() {
     try {
       await api("/notifications/read-all", { method: "PATCH", body: {} });
-      qc.invalidateQueries({ queryKey: ["notifications"] });
+      await qc.invalidateQueries({ queryKey: ["notifications"] }).catch(() => undefined);
     } catch { toast.error("Could not mark all as read"); }
   }
 
@@ -236,7 +236,7 @@ function SidebarContent({ onNavigate, initialUser, initialMemberships, initialIn
             {memberships.map((m) => (
               <DropdownMenuItem key={m.instituteId} onClick={async () => {
                 await setActiveInstitute(m.instituteId);
-                qc.invalidateQueries();
+                await qc.invalidateQueries().catch(() => undefined);
                 router.refresh(); // re-run SSR seed for the new tenant
                 toast.success(`Switched to ${m.institute.name}`);
                 onNavigate?.();
@@ -334,8 +334,8 @@ export function AppShell({ children, initialUser, initialMemberships, initialIns
   const mustChange = Boolean((storeUser ?? initialUser)?.mustChangePassword);
   React.useEffect(() => {
     if (mustChange && pathname !== "/app/profile") {
-      toast.error("Please set a new password to continue.");
       router.replace("/app/profile?forcePassword=1");
+      toast.error("Please set a new password to continue.");
     }
   }, [mustChange, pathname, router]);
 
@@ -351,9 +351,9 @@ export function AppShell({ children, initialUser, initialMemberships, initialIns
   async function doLogout() {
     try { await api("/auth/logout", { method: "POST", body: {}, tenant: false }); } catch { /* local logout anyway */ }
     await logout(); // also clears the SSR session cookie
-    toast.success("Logged out");
     router.push("/login");
     router.refresh();
+    toast.success("Logged out");
   }
 
   return (

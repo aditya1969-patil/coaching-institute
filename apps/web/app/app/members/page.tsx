@@ -146,8 +146,8 @@ function InviteDialog({ open, onOpenChange, grantableRoles }: { open: boolean; o
     {
       invalidate: [["members"]],
       onSuccess: () => {
-        toast.success(`${form.name} invited as ${titleCase(form.role)}. A temporary password was emailed to them.`);
         onOpenChange(false);
+        toast.success(`${form.name} invited as ${titleCase(form.role)}. A temporary password was emailed to them.`);
         setForm({ name: "", email: "", phone: "", role: "TEACHER" });
       },
     },

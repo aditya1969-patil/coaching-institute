@@ -25,8 +25,8 @@ export function ForgotForm() {
       if (token) {
         if (password.length < 8) { toast.error("Password must be at least 8 characters"); return; }
         await api("/auth/reset-password", { body: { token, password }, tenant: false });
-        toast.success("Password updated. Log in with your new password.");
         router.push("/login");
+        toast.success("Password updated. Log in with your new password.");
       } else {
         await api("/auth/forgot-password", { body: { email }, tenant: false });
         setSent(true);

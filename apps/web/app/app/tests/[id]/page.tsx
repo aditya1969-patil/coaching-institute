@@ -16,7 +16,8 @@ import { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle } from "
 import { Input } from "@/components/ui/input";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { api, ApiError, asList } from "@/lib/api";
-import { useApiMutation, useList, useOne } from "@/lib/hooks";
+import { invalidateAndWait, useApiMutation, useList, useOne } from "@/lib/hooks";
+import { useQueryClient } from "@tanstack/react-query";
 import { useRole } from "@/lib/store";
 import { cn } from "@/lib/utils";
 
@@ -61,6 +62,7 @@ export default function TestDetailPage() {
 
 /* ---------------- Student: take test ---------------- */
 function TakeTest({ test }: { test: TestDetail }) {
+  const qc = useQueryClient();
   const [attempt, setAttempt] = React.useState<Attempt | null>(null);
   const [answers, setAnswers] = React.useState<Record<string, number>>({});
   const [current, setCurrent] = React.useState(0);
@@ -99,12 +101,14 @@ function TakeTest({ test }: { test: TestDetail }) {
         detail = await api<ResultDetail>(`/tests/attempts/${attempt.id}/result`);
       } catch { /* submit response already has score */ }
       setResult({ ...data, ...detail });
+      // Tests list / results must not show the pre-submit state on return.
+      await invalidateAndWait(qc, [["tests"], ["results"]]);
       toast.success(auto ? "Time up — test auto-submitted" : "Test submitted");
     } catch (e) {
       submittedRef.current = false;
       toast.error(e instanceof ApiError ? e.message : "Submit failed. Please retry.");
     }
-  }, [attempt, answers]);
+  }, [attempt, answers, qc]);
 
   React.useEffect(() => {
     if (secondsLeft === null || result) return;
