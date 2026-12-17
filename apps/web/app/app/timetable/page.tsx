@@ -1,9 +1,10 @@
 "use client";
 import * as React from "react";
 import { toast } from "sonner";
-import { CalendarDays, Plus, Trash2 } from "lucide-react";
+import { CalendarDays, Pencil, Plus, Trash2 } from "lucide-react";
 import {
-  ConfirmDialog, EmptyState, ErrorState, Field, LoadingRows, PageHeader, SelectField,
+  ConfirmDialog, EmptyState, ErrorState, Field, LoadingRows, PageHeader, SearchInput,
+  SelectField,
 } from "@/components/common";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -28,7 +29,10 @@ export default function TimetablePage() {
   const canWrite = role === "OWNER" || role === "ADMIN";
   const [batchFilter, setBatchFilter] = React.useState<string | null>(null);
   const [createOpen, setCreateOpen] = React.useState(false);
+  const [editing, setEditing] = React.useState<Slot | null>(null);
   const [deleting, setDeleting] = React.useState<Slot | null>(null);
+  const [search, setSearch] = React.useState("");
+  const [dayFilter, setDayFilter] = React.useState("ALL");
   const todayIdx = instituteDayOfWeek();
 
   const batches = useList<Batch>(["batches"], "/batches");
@@ -36,9 +40,14 @@ export default function TimetablePage() {
   // first batch instead of "All batches". Backend already scopes the list.
   const scopedRole = role === "TEACHER" || role === "STUDENT" || role === "PARENT";
   const effectiveFilter = batchFilter ?? (scopedRole ? (batches.data?.[0]?.id ?? "ALL") : "ALL");
+  const slotParams = new URLSearchParams({
+    ...(effectiveFilter !== "ALL" ? { batchId: effectiveFilter } : {}),
+    ...(search ? { search } : {}),
+    ...(dayFilter !== "ALL" ? { dayOfWeek: dayFilter } : {}),
+  });
   const slots = useList<Slot>(
-    ["timetable", effectiveFilter],
-    effectiveFilter === "ALL" ? "/timetable" : `/timetable?batchId=${effectiveFilter}`,
+    ["timetable", effectiveFilter, search, dayFilter],
+    `/timetable?${slotParams.toString()}`,
   );
   const subjects = useList<Subject>(["subjects", "all"], "/subjects");
   const teachers = useList<Member>(["members", "TEACHER"], "/members?role=TEACHER", canWrite);
@@ -55,9 +64,17 @@ export default function TimetablePage() {
     <div>
       <PageHeader title="Timetable" description={role === "PARENT" ? "Your child's weekly class schedule." : role === "STUDENT" ? "Your weekly class schedule." : "Weekly schedule. Teacher, room and batch clashes are blocked automatically."}
         action={canWrite ? <Button onClick={() => setCreateOpen(true)}><Plus /> Add slot</Button> : undefined} />
-      <div className="mb-4 w-64">
-        <SelectField value={effectiveFilter} onChange={setBatchFilter} placeholder={scopedRole ? "All my batches" : "All batches"}
-          options={[{ value: "ALL", label: scopedRole ? "All my batches" : "All batches" }, ...(batches.data ?? []).map((b) => ({ value: b.id, label: b.name }))]} />
+      <div className="mb-4 flex flex-wrap items-center gap-3">
+        <SearchInput value={search} onChange={setSearch} placeholder="Search subject, batch, room…" />
+        <div className="w-64">
+          <SelectField value={effectiveFilter} onChange={setBatchFilter} placeholder={scopedRole ? "All my batches" : "All batches"}
+            options={[{ value: "ALL", label: scopedRole ? "All my batches" : "All batches" }, ...(batches.data ?? []).map((b) => ({ value: b.id, label: b.name }))]} />
+        </div>
+        <div className="w-44">
+          <SelectField value={dayFilter} onChange={setDayFilter} placeholder="All days"
+            options={[{ value: "ALL", label: "All days" }, ...DAYS.map((d, i) => ({ value: String(i), label: d }))]} />
+        </div>
+        <Badge variant="secondary">{(slots.data ?? []).length} slots</Badge>
       </div>
 
       {slots.isLoading ? <LoadingRows />
@@ -81,9 +98,14 @@ export default function TimetablePage() {
                     <p className="text-xs text-muted-foreground">{s.startTime}–{s.endTime}{s.room ? ` · ${roomLabel(s.room)}` : ""}</p>
                     {(s.teacher?.name ?? s.teacherName) ? <p className="text-xs text-muted-foreground">{s.teacher?.name ?? s.teacherName}</p> : null}
                     {canWrite ? (
-                      <Button size="sm" variant="ghost" className="mt-1 h-7 px-2 text-destructive" onClick={() => setDeleting(s)}>
-                        <Trash2 className="h-3.5 w-3.5" /> Remove
-                      </Button>
+                      <div className="mt-1 flex gap-1">
+                        <Button size="sm" variant="ghost" className="h-7 px-2" onClick={() => setEditing(s)}>
+                          <Pencil className="h-3.5 w-3.5" /> Edit
+                        </Button>
+                        <Button size="sm" variant="ghost" className="h-7 px-2 text-destructive" onClick={() => setDeleting(s)}>
+                          <Trash2 className="h-3.5 w-3.5" /> Remove
+                        </Button>
+                      </div>
                     ) : null}
                   </div>
                 ))}
@@ -99,6 +121,10 @@ export default function TimetablePage() {
 
       <CreateSlotDialog open={createOpen} onOpenChange={setCreateOpen}
         batches={batches.data ?? []} subjects={subjects.data ?? []} teachers={teachers.data ?? []} />
+      {editing ? (
+        <CreateSlotDialog open slot={editing} onOpenChange={(o) => !o && setEditing(null)}
+          batches={batches.data ?? []} subjects={subjects.data ?? []} teachers={teachers.data ?? []} />
+      ) : null}
       <ConfirmDialog open={Boolean(deleting)} onOpenChange={(o) => !o && setDeleting(null)}
         title="Remove this timetable slot?"
         description={`${deleting?.subject?.name ?? "Class"} · ${deleting ? DAYS[deleting.dayOfWeek] : ""} ${deleting?.startTime ?? ""}–${deleting?.endTime ?? ""}`}
@@ -108,15 +134,20 @@ export default function TimetablePage() {
   );
 }
 
-function CreateSlotDialog({ open, onOpenChange, batches, subjects, teachers }: {
+function CreateSlotDialog({ open, onOpenChange, batches, subjects, teachers, slot }: {
   open: boolean; onOpenChange: (o: boolean) => void;
-  batches: Batch[]; subjects: Subject[]; teachers: Member[];
+  batches: Batch[]; subjects: Subject[]; teachers: Member[]; slot?: Slot;
 }) {
-  const [form, setForm] = React.useState({ batchId: "", subjectId: "", teacherId: "", room: "", dayOfWeek: "1", startTime: "17:00", endTime: "18:00" });
+  const [form, setForm] = React.useState(slot ? {
+    batchId: slot.batchId, subjectId: slot.subjectId, teacherId: slot.teacherId ?? "",
+    room: slot.room ?? "", dayOfWeek: String(slot.dayOfWeek),
+    startTime: slot.startTime, endTime: slot.endTime,
+  } : { batchId: "", subjectId: "", teacherId: "", room: "", dayOfWeek: "1", startTime: "17:00", endTime: "18:00" });
   const batch = batches.find((b) => b.id === form.batchId);
   const courseSubjects = subjects.filter((s) => !batch || s.courseId === batch.courseId);
   const create = useApiMutation(
-    () => api("/timetable", {
+    () => api(slot ? `/timetable/${slot.id}` : "/timetable", {
+      method: slot ? "PATCH" : "POST",
       body: {
         batchId: form.batchId, subjectId: form.subjectId,
         teacherId: form.teacherId || undefined, room: form.room || undefined,
@@ -124,7 +155,8 @@ function CreateSlotDialog({ open, onOpenChange, batches, subjects, teachers }: {
       },
     }),
     {
-      invalidate: [["timetable"]], success: "Timetable slot added", silentError: true,
+      invalidate: [["timetable"]],
+      success: slot ? "Timetable slot updated" : "Timetable slot added", silentError: true,
       onSuccess: () => onOpenChange(false),
     },
   );
@@ -140,7 +172,7 @@ function CreateSlotDialog({ open, onOpenChange, batches, subjects, teachers }: {
       if (err instanceof ApiError && err.status === 409) {
         toast.error(`Clash detected: ${err.message}`);
       } else {
-        toast.error(err instanceof ApiError ? err.message : "Could not add the slot");
+        toast.error(err instanceof ApiError ? err.message : slot ? "Could not update the slot" : "Could not add the slot");
       }
     }
   }
@@ -149,7 +181,7 @@ function CreateSlotDialog({ open, onOpenChange, batches, subjects, teachers }: {
     <Dialog open={open} onOpenChange={onOpenChange}>
       <DialogContent>
         <DialogHeader>
-          <DialogTitle>Add timetable slot</DialogTitle>
+          <DialogTitle>{slot ? "Edit timetable slot" : "Add timetable slot"}</DialogTitle>
           <DialogDescription>If the teacher, room or batch is busy at that time, you will see exactly what clashes.</DialogDescription>
         </DialogHeader>
         <form method="post" className="space-y-4" onSubmit={submit}>
@@ -181,7 +213,7 @@ function CreateSlotDialog({ open, onOpenChange, batches, subjects, teachers }: {
           </div>
           <DialogFooter>
             <Button type="button" variant="outline" onClick={() => onOpenChange(false)}>Cancel</Button>
-            <Button type="submit" loading={create.isPending}>Add slot</Button>
+            <Button type="submit" loading={create.isPending}>{slot ? "Save changes" : "Add slot"}</Button>
           </DialogFooter>
         </form>
       </DialogContent>

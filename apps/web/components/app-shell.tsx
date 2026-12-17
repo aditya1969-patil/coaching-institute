@@ -5,7 +5,7 @@ import { usePathname, useRouter } from "next/navigation";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { toast } from "sonner";
 import {
-  Award, BarChart3, Bell, BookOpen, Building2, CalendarCheck, CalendarDays, CheckCheck,
+  Award, BarChart3, Bell, BookOpen, Briefcase, Building2, CalendarCheck, CalendarDays, CheckCheck,
   ChevronDown, ClipboardList, CreditCard, FileQuestion, GraduationCap, HelpCircle,
   LayoutDashboard, LogOut, Megaphone, Menu, NotebookPen, ScrollText, Search, Settings,
   ShieldCheck, UserCircle, Users, UserCheck, Wallet, DoorOpen, Layers, Crown, Loader2,
@@ -56,7 +56,8 @@ const NAV: { section: string; items: NavItem[] }[] = [
   ]},
   { section: "Finance & Admin", items: [
     { href: "/app/fees", label: "Fees", icon: Wallet, roles: ["OWNER", "ADMIN", "RECEPTIONIST", "STUDENT", "PARENT"] },
-    { href: "/app/reports", label: "Reports", icon: BarChart3, roles: ADMIN },
+    { href: "/app/staff", label: "Staff & Payroll", icon: Briefcase, roles: STAFF },
+    { href: "/app/reports", label: "Reports", icon: BarChart3, roles: [...ADMIN, "RECEPTIONIST", "TEACHER"] },
     { href: "/app/audit", label: "Audit Log", icon: ScrollText, roles: ADMIN },
     { href: "/app/billing", label: "Plan & Billing", icon: CreditCard, roles: ADMIN },
     { href: "/app/settings", label: "Settings & Branding", icon: Settings, roles: ADMIN },

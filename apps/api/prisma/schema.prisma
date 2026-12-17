@@ -67,6 +67,9 @@ enum AttendanceStatus {
   PRESENT
   ABSENT
   LATE
+  // Approved leave (PR7 chunk 4): shown in history, excluded from the
+  // attendance-percentage denominator (never counts as absent).
+  LEAVE
 }
 
 enum TestStatus {
@@ -102,6 +105,15 @@ enum BatchMode {
   HYBRID
 }
 
+// Staff attendance (PR7 chunk 6): separate from student AttendanceStatus —
+// staff have HALF_DAY and no LATE distinction that affects pay.
+enum StaffAttendanceStatus {
+  PRESENT
+  ABSENT
+  LEAVE
+  HALF_DAY
+}
+
 model User {
   id             String   @id @default(cuid())
   name           String
@@ -127,6 +139,9 @@ model User {
   submissions       HomeworkSubmission[]
   doubts            Doubt[]
   certificates      Certificate[]      @relation("CertificateStudent")
+  staffAttendance   StaffAttendance[]  @relation("StaffAttendanceUser")
+  salaryStructures  SalaryStructure[]  @relation("SalaryStructureUser")
+  payslips          Payslip[]          @relation("PayslipUser")
 
   @@index([email])
   mustChangePassword Boolean @default(false)
@@ -147,6 +162,20 @@ model Institute {
   secondaryColor String?         @default("#d4a017")
   tagline        String?
   address        String?
+  // Homework due reminders (in-app + email) on/off per institute.
+  homeworkRemindersEnabled Boolean @default(true)
+  // Late-fee policy (PR7 chunk 5): off by default. FLAT = fixed ₹ once
+  // after grace days; PERCENT = % of instalment amount per started month
+  // overdue beyond grace. Accrued into FeeInstallment.lateFeeAmount by an
+  // hourly job; principal `amount` is never mutated by late fee.
+  lateFeeEnabled   Boolean @default(false)
+  lateFeeGraceDays Int     @default(0)
+  lateFeeType      String  @default("FLAT") // FLAT | PERCENT
+  lateFeeValue     Int     @default(0)
+  // Payroll policy (PR7 chunk 6): paid leave days per month and the
+  // working-days divisor for per-day deduction (base / workingDays).
+  payrollPaidLeaveDays Int @default(1)
+  payrollWorkingDays   Int @default(26)
   plan           Plan            @default(FREE)
   status         InstituteStatus @default(ACTIVE)
   planExpiresAt  DateTime?
@@ -165,7 +194,12 @@ model Institute {
   installments   FeeInstallment[]
   payments       Payment[]
   discounts      DiscountRequest[]
+  enquiryFollowUps EnquiryFollowUp[]
   attendance     AttendanceSession[]
+  holidays       AttendanceHoliday[]
+  staffAttendance StaffAttendance[]
+  salaryStructures SalaryStructure[]
+  payslips       Payslip[]
   questions      Question[]
   tests          Test[]
   materials      Material[]
@@ -268,6 +302,10 @@ model Course {
   description String?
   duration    String?
   fee         Int       @default(0)
+  // Fee-plan template (PR7 chunk 5): default instalment count offered at
+  // admission for this course. Editing it affects future admissions only;
+  // existing students' instalments are never rewritten.
+  defaultInstallments Int @default(3)
   isActive    Boolean   @default(true)
   createdAt   DateTime  @default(now())
   updatedAt   DateTime  @updatedAt
@@ -295,6 +333,7 @@ model Subject {
   chapters  Chapter[]
   timetable TimetableEntry[]
   questions Question[]
+  homework  Homework[]
 
   @@index([instituteId])
   @@index([courseId])
@@ -339,6 +378,7 @@ model Batch {
   enrollments   Enrollment[]
   timetable     TimetableEntry[]
   attendance    AttendanceSession[]
+  holidays      AttendanceHoliday[]
   tests         Test[]
   materials     Material[]
   homework      Homework[]
@@ -401,12 +441,35 @@ model Enquiry {
   source       String?       @default("WALK_IN")
   followUpAt   DateTime?
   assignedToId String?
+  // Dedupe for the hourly follow-up reminder (one per institute day).
+  lastFollowUpReminderAt DateTime?
   convertedStudentId String? @unique
   createdAt    DateTime      @default(now())
   updatedAt    DateTime      @updatedAt
 
   @@index([instituteId, status])
+  @@index([instituteId, followUpAt])
   version Int @default(1)
+
+  followUps EnquiryFollowUp[]
+}
+
+// Enquiry follow-up history (PR7 chunk 5): who talked, when, outcome, and
+// the next follow-up date set at that time. Enquiry.followUpAt always
+// mirrors the latest nextFollowUpAt (the actionable date).
+model EnquiryFollowUp {
+  id             String    @id @default(cuid())
+  instituteId    String
+  institute      Institute @relation(fields: [instituteId], references: [id], onDelete: Cascade)
+  enquiryId      String
+  enquiry        Enquiry   @relation(fields: [enquiryId], references: [id], onDelete: Cascade)
+  note           String
+  outcome        String?   // e.g. NO_ANSWER | INTERESTED | VISIT_PLANNED | NOT_INTERESTED | OTHER
+  nextFollowUpAt DateTime?
+  createdById    String?
+  createdAt      DateTime  @default(now())
+
+  @@index([instituteId, enquiryId, createdAt])
 }
 
 model FeeInstallment {
@@ -418,6 +481,12 @@ model FeeInstallment {
   amount      Int
   paidAmount  Int               @default(0)
   discount    Int               @default(0)
+  // Late fee (PR7 chunk 5): accrued separately from principal `amount`.
+  // Payable = amount + lateFeeAmount - lateFeeWaived. Waiver is explicit
+  // (Owner/Admin, reason + audit), never a silent principal edit.
+  lateFeeAmount Int             @default(0)
+  lateFeeWaived Int             @default(0)
+  lateFeeWaiveReason String?
   dueDate     DateTime
   status      InstallmentStatus @default(PENDING)
   createdAt   DateTime          @default(now())
@@ -502,6 +571,131 @@ model AttendanceRecord {
   @@index([studentId])
 }
 
+// Staff attendance (PR7 chunk 6): one row per staff member per institute
+// calendar date (UTC midnight). Only Owner/Admin mark other staff; a staff
+// member may check in for themself (today only, PRESENT). Institute
+// holidays (AttendanceHoliday, batchId null) are never marked — no record
+// is expected that day and it never counts against pay.
+model StaffAttendance {
+  id          String               @id @default(cuid())
+  instituteId String
+  institute   Institute            @relation(fields: [instituteId], references: [id], onDelete: Cascade)
+  userId      String
+  user        User                 @relation("StaffAttendanceUser", fields: [userId], references: [id], onDelete: Cascade)
+  date        DateTime
+  status      StaffAttendanceStatus
+  note        String?
+  markedById  String?
+  createdAt   DateTime             @default(now())
+  updatedAt   DateTime             @updatedAt
+
+  @@unique([instituteId, userId, date])
+  @@index([instituteId, date])
+  @@index([userId, date])
+}
+
+// Monthly salary structure per staff member (PR7 chunk 6). One current
+// structure per (institute, user); editing it affects FUTURE payslips
+// only — generated payslips snapshot the figures and are never rewritten.
+model SalaryStructure {
+  id           String   @id @default(cuid())
+  instituteId  String
+  institute    Institute @relation(fields: [instituteId], references: [id], onDelete: Cascade)
+  userId       String
+  user         User     @relation("SalaryStructureUser", fields: [userId], references: [id], onDelete: Cascade)
+  baseSalary   Int
+  allowances   Int      @default(0)
+  // Fixed monthly deductions (e.g. PF/advance) — separate from the
+  // attendance deduction, which is computed per payslip.
+  deductions   Int      @default(0)
+  note         String?
+  createdById  String?
+  updatedById  String?
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
+
+  @@unique([instituteId, userId])
+  @@index([instituteId])
+}
+
+// Monthly payslip (PR7 chunk 6): a snapshot, never recomputed silently.
+// Generate from the current salary structure + that month's marked staff
+// attendance. Only marked ABSENT / excess LEAVE / HALF_DAY deduct;
+// unmarked days deduct nothing (no silent pay cut for a missed mark).
+// Money is whole rupees (Int); per-day rate is rounded to the nearest
+// rupee once, then multiplied — see computePayslip in @coaching/shared.
+model Payslip {
+  id                String   @id @default(cuid())
+  instituteId       String
+  institute         Institute @relation(fields: [instituteId], references: [id], onDelete: Cascade)
+  userId            String
+  user              User     @relation("PayslipUser", fields: [userId], references: [id], onDelete: Cascade)
+  month             String   // YYYY-MM (institute calendar month)
+  baseSalary        Int
+  allowances        Int
+  fixedDeductions   Int
+  workingDays       Int
+  paidLeaveDays     Int
+  presentDays       Int
+  halfDays          Int
+  absentDays        Int
+  leaveDays         Int
+  unpaidDays        Float
+  perDayRate        Int
+  attendanceDeduction Int
+  gross             Int
+  netPay            Int
+  status            String   @default("GENERATED") // GENERATED | PAID
+  paidAt            DateTime?
+  paidMethod        String?
+  paidNote          String?
+  generatedById     String?
+  createdAt         DateTime @default(now())
+  updatedAt         DateTime @updatedAt
+
+  @@unique([instituteId, userId, month])
+  @@index([instituteId, month])
+  @@index([userId, month])
+}
+
+// Institute/batch holiday (PR7 chunk 4): no attendance is expected that
+// day, so it never enters any percentage denominator. batchId null =
+// whole institute. Date is an institute calendar date (UTC midnight).
+model AttendanceHoliday {
+  id          String    @id @default(cuid())
+  instituteId String
+  institute   Institute @relation(fields: [instituteId], references: [id], onDelete: Cascade)
+  batchId     String?
+  batch       Batch?    @relation(fields: [batchId], references: [id], onDelete: Cascade)
+  date        DateTime
+  reason      String?
+  createdById String?
+  createdAt   DateTime  @default(now())
+  updatedAt   DateTime  @updatedAt
+
+  @@index([instituteId, date])
+  @@index([batchId, date])
+}
+
+// One row per homework/student/reminder-kind: the dedupe key that makes
+// the hourly reminder job safe on a sleeping host. emailDelivered=false
+// means the email channel failed/was unconfigured and a later hourly run
+// retries ONLY the email (the in-app notification is never duplicated).
+model HomeworkReminderLog {
+  id             String   @id @default(cuid())
+  instituteId    String
+  homeworkId     String
+  homework       Homework @relation(fields: [homeworkId], references: [id], onDelete: Cascade)
+  studentId      String
+  kind           String // DAY_BEFORE | DUE_TODAY
+  emailDelivered Boolean  @default(false)
+  createdAt      DateTime @default(now())
+  updatedAt      DateTime @updatedAt
+
+  @@unique([homeworkId, studentId, kind])
+  @@index([instituteId])
+}
+
 model Question {
   id           String    @id @default(cuid())
   instituteId  String
@@ -513,6 +707,11 @@ model Question {
   text         String
   options      Json // string[]
   correctIndex Int
+  // Question bank (PR7 chunk 3): per-question marks + difficulty. Marks are
+  // snapshotted onto TestQuestion at attach time so later bank edits never
+  // change a published paper's scoring.
+  marks        Float     @default(4)
+  difficulty   String    @default("MEDIUM") // EASY | MEDIUM | HARD
   explanation  String?
   createdById  String?
   createdAt    DateTime  @default(now())
@@ -537,9 +736,12 @@ model Test {
   batch                    Batch?     @relation(fields: [batchId], references: [id], onDelete: SetNull)
   durationMinutes          Int        @default(60)
   marksPerQuestion         Float      @default(4)
-  negativeMarksPerQuestion Float      @default(1)
+  negativeMarksPerQuestion Float      @default(0)
   status                   TestStatus @default(DRAFT)
   scheduledAt              DateTime?
+  // Attempt window end (PR7 chunk 3): no start after this instant; a test
+  // past endsAt reads as CLOSED even before the hourly auto-close job runs.
+  endsAt                   DateTime?
   createdById              String?
   createdAt                DateTime   @default(now())
   updatedAt                DateTime   @updatedAt
@@ -560,6 +762,9 @@ model TestQuestion {
   questionId String
   question   Question @relation(fields: [questionId], references: [id], onDelete: Cascade)
   order      Int      @default(0)
+  // Marks snapshot from the bank question at attach time; null on legacy
+  // rows means "use the test's marksPerQuestion".
+  marks      Float?
 
   @@unique([testId, questionId])
   @@index([instituteId])
@@ -635,15 +840,25 @@ model Homework {
   description String?
   batchId     String?
   batch       Batch?    @relation(fields: [batchId], references: [id], onDelete: SetNull)
+  // Subject + max marks (PR7 chunk 4): subject is a real relation (the
+  // pre-PR6 UI fields saved nowhere); grading is capped at maxMarks.
+  subjectId   String?
+  subject     Subject?  @relation(fields: [subjectId], references: [id], onDelete: SetNull)
+  maxMarks    Float?
   dueAt       DateTime?
   createdById String?
+  // Soft delete (PR7 features): submissions/grades are history, so a deleted
+  // homework is hidden from every list but its submissions survive.
+  deletedAt   DateTime?
   createdAt   DateTime  @default(now())
   updatedAt   DateTime  @updatedAt
 
   submissions HomeworkSubmission[]
+  reminders   HomeworkReminderLog[]
 
   @@index([instituteId])
   @@index([batchId])
+  @@index([subjectId])
 }
 
 model HomeworkSubmission {
@@ -762,6 +977,10 @@ model Certificate {
   title           String    @default("Certificate of Completion")
   issuedById      String?
   issuedAt        DateTime  @default(now())
+  // Revoke, never delete (PR7 features): a revoked certificate stays on
+  // record and public verification reports it as revoked, not "not found".
+  revokedAt       DateTime?
+  revokeReason    String?
   createdAt       DateTime  @default(now())
 
   @@index([instituteId])

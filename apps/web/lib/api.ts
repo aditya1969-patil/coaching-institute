@@ -266,3 +266,16 @@ export async function openAuthenticatedFile(url: string): Promise<void> {
     throw e;
   }
 }
+
+/** Download a CSV export endpoint (authenticated) as a file. */
+export async function downloadCsv(path: string, filename: string): Promise<void> {
+  const blob = await api<Blob>(path, { raw: true });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 60_000);
+}

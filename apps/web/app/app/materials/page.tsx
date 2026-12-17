@@ -2,9 +2,9 @@
 import * as React from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { toast } from "sonner";
-import { ExternalLink, FileText, Link2, NotebookPen, Plus, Trash2, Upload, Video } from "lucide-react";
+import { ExternalLink, FileText, Link2, NotebookPen, Pencil, Plus, Trash2, Upload, Video } from "lucide-react";
 import {
-  ConfirmDialog, EmptyState, ErrorState, Field, FileOpenButton, LoadingCards, PageHeader, SearchInput, SelectField,
+  ConfirmDialog, EmptyState, ErrorState, Field, FileOpenButton, LoadingCards, PageHeader, SearchInput, SelectField, SortSelect,
 } from "@/components/common";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -18,7 +18,8 @@ import { fmtDate, titleCase } from "@/lib/utils";
 
 interface Material {
   id: string; title: string; type: string; url?: string | null; fileUrl?: string | null;
-  chapter?: { name: string } | null; batch?: { name: string } | null; createdAt: string;
+  chapter?: { id?: string; name?: string; title?: string } | null; batch?: { id?: string; name: string } | null;
+  chapterId?: string | null; batchId?: string | null; createdAt: string;
   uploadedBy?: { name: string } | null;
 }
 interface Batch { id: string; name: string }
@@ -33,15 +34,24 @@ export default function MaterialsPage() {
   const canUpload = role === "OWNER" || role === "ADMIN" || role === "TEACHER";
   const [search, setSearch] = React.useState("");
   const [batchId, setBatchId] = React.useState("ALL");
+  const [type, setType] = React.useState("ALL");
+  const [sort, setSort] = React.useState("createdAt:desc");
   const [createOpen, setCreateOpen] = React.useState(false);
+  const [editing, setEditing] = React.useState<Material | null>(null);
   const [deleting, setDeleting] = React.useState<Material | null>(null);
 
+  const listParams = new URLSearchParams({
+    ...(search ? { search } : {}),
+    ...(batchId !== "ALL" ? { batchId } : {}),
+    ...(type !== "ALL" ? { type } : {}),
+    sort,
+  });
   const materials = useList<Material>(
-    ["materials", batchId],
-    batchId === "ALL" ? "/materials" : `/materials?batchId=${batchId}`,
+    ["materials", search, batchId, type, sort],
+    `/materials?${listParams.toString()}`,
   );
   const batches = useList<Batch>(["batches"], "/batches", canUpload);
-  const rows = (materials.data ?? []).filter((m) => m.title.toLowerCase().includes(search.toLowerCase()));
+  const rows = materials.data ?? [];
 
   return (
     <div>
@@ -50,11 +60,23 @@ export default function MaterialsPage() {
       <div className="mb-4 flex flex-wrap items-center gap-3">
         <SearchInput value={search} onChange={setSearch} placeholder="Search material…" />
         {canUpload ? (
-          <div className="w-56">
+          <div className="w-48">
             <SelectField value={batchId} onChange={setBatchId} placeholder="All batches"
               options={[{ value: "ALL", label: "All batches" }, ...(batches.data ?? []).map((b) => ({ value: b.id, label: b.name }))]} />
           </div>
         ) : null}
+        <div className="w-36">
+          <SelectField value={type} onChange={setType} placeholder="All types"
+            options={[{ value: "ALL", label: "All types" }, ...["PDF", "VIDEO", "LINK", "NOTE"].map((t) => ({ value: t, label: titleCase(t) }))]} />
+        </div>
+        <div className="w-44">
+          <SortSelect value={sort} onChange={setSort} options={[
+            { value: "createdAt:desc", label: "Newest first" },
+            { value: "createdAt:asc", label: "Oldest first" },
+            { value: "title:asc", label: "Title A–Z" },
+            { value: "title:desc", label: "Title Z–A" },
+          ]} />
+        </div>
         <Badge variant="secondary">{rows.length} items</Badge>
       </div>
 
@@ -87,9 +109,14 @@ export default function MaterialsPage() {
                       <FileOpenButton url={href} size="sm" className="flex-1"><ExternalLink /> Open</FileOpenButton>
                     ) : <Button size="sm" className="flex-1" disabled>No file attached</Button>}
                     {canUpload ? (
-                      <Button size="sm" variant="ghost" aria-label="Delete material" onClick={() => setDeleting(m)}>
-                        <Trash2 className="text-destructive" />
-                      </Button>
+                      <>
+                        <Button size="sm" variant="ghost" aria-label="Edit material" onClick={() => setEditing(m)}>
+                          <Pencil />
+                        </Button>
+                        <Button size="sm" variant="ghost" aria-label="Delete material" onClick={() => setDeleting(m)}>
+                          <Trash2 className="text-destructive" />
+                        </Button>
+                      </>
                     ) : null}
                   </div>
                 </CardContent>
@@ -100,6 +127,9 @@ export default function MaterialsPage() {
       )}
 
       <CreateMaterialDialog open={createOpen} onOpenChange={setCreateOpen} batches={batches.data ?? []} />
+      {editing ? (
+        <EditMaterialDialog material={editing} batches={batches.data ?? []} onClose={() => setEditing(null)} />
+      ) : null}
       <ConfirmDialog open={Boolean(deleting)} onOpenChange={(o) => !o && setDeleting(null)}
         title={`Delete “${deleting?.title ?? ""}”?`} description="You will get an Undo option for a few seconds."
         onConfirm={() => {
@@ -191,6 +221,51 @@ function CreateMaterialDialog({ open, onOpenChange, batches }: {
           <DialogFooter>
             <Button type="button" variant="outline" onClick={() => onOpenChange(false)}>Cancel</Button>
             <Button type="submit" loading={create.isPending}>Add material</Button>
+          </DialogFooter>
+        </form>
+      </DialogContent>
+    </Dialog>
+  );
+}
+
+function EditMaterialDialog({ material, batches, onClose }: {
+  material: Material; batches: Batch[]; onClose: () => void;
+}) {
+  const [form, setForm] = React.useState({
+    title: material.title, type: material.type,
+    url: material.url ?? "", batchId: material.batchId ?? material.batch?.id ?? "",
+  });
+  const save = useApiMutation(
+    () => api(`/materials/${material.id}`, { method: "PATCH", body: {
+      title: form.title, type: form.type,
+      url: form.url || undefined, batchId: form.batchId || undefined,
+    } }),
+    { invalidate: [["materials"]], success: "Material updated", onSuccess: onClose },
+  );
+  return (
+    <Dialog open onOpenChange={(o) => !o && onClose()}>
+      <DialogContent>
+        <DialogHeader><DialogTitle>Edit material</DialogTitle></DialogHeader>
+        <form method="post" className="space-y-4" onSubmit={(e) => {
+          e.preventDefault();
+          if (form.title.trim().length < 2) return toast.error("Enter a title");
+          save.mutate(undefined as never);
+        }}>
+          <Field label="Title"><Input value={form.title} onChange={(e) => setForm({ ...form, title: e.target.value })} required /></Field>
+          <div className="grid gap-4 sm:grid-cols-2">
+            <Field label="Type">
+              <SelectField value={form.type} onChange={(v) => setForm({ ...form, type: v })}
+                options={["PDF", "VIDEO", "LINK", "NOTE"].map((t) => ({ value: t, label: titleCase(t) }))} />
+            </Field>
+            <Field label="Batch">
+              <SelectField value={form.batchId} onChange={(v) => setForm({ ...form, batchId: v })} placeholder="All batches"
+                options={batches.map((b) => ({ value: b.id, label: b.name }))} />
+            </Field>
+          </div>
+          <Field label="Link (for video/link material)"><Input value={form.url} onChange={(e) => setForm({ ...form, url: e.target.value })} placeholder="https://…" /></Field>
+          <DialogFooter>
+            <Button type="button" variant="outline" onClick={onClose}>Cancel</Button>
+            <Button type="submit" loading={save.isPending}>Save changes</Button>
           </DialogFooter>
         </form>
       </DialogContent>

@@ -1,9 +1,11 @@
 "use client";
 import * as React from "react";
 import { toast } from "sonner";
-import { CheckCircle2, HelpCircle, MessageSquareReply, Plus } from "lucide-react";
+import { CheckCircle2, HelpCircle, MessageSquareReply, Plus, Trash2 } from "lucide-react";
+import { useQueryClient } from "@tanstack/react-query";
 import {
-  EmptyState, ErrorState, Field, LoadingRows, PageHeader, SelectField, StatusBadge,
+  ConfirmDialog, EmptyState, ErrorState, Field, LoadingRows, PageHeader, SearchInput,
+  SelectField, SortSelect, StatusBadge,
 } from "@/components/common";
 import { Avatar, AvatarFallback } from "@/components/ui/avatar";
 import { Badge } from "@/components/ui/badge";
@@ -13,7 +15,7 @@ import { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle } from "
 import { Input } from "@/components/ui/input";
 import { Textarea } from "@/components/ui/textarea";
 import { api, asList } from "@/lib/api";
-import { useApiMutation, useList } from "@/lib/hooks";
+import { deleteWithUndo, useApiMutation, useList } from "@/lib/hooks";
 import { useRole } from "@/lib/store";
 import { ALL_CHILDREN, ChildSwitcher, useParentChildren } from "@/components/child-switcher";
 import { fmtDateTime, initials, titleCase } from "@/lib/utils";
@@ -33,11 +35,24 @@ export default function DoubtsPage() {
   const isParent = role === "PARENT";
   const [childId, setChildId] = React.useState(ALL_CHILDREN);
   const { children } = useParentChildren();
+  const qc = useQueryClient();
   const [status, setStatus] = React.useState("ALL");
+  const [search, setSearch] = React.useState("");
+  const [sort, setSort] = React.useState("createdAt:desc");
+  const [deleting, setDeleting] = React.useState<Doubt | null>(null);
+  const canDeleteAny = role === "OWNER" || role === "ADMIN";
   const [askOpen, setAskOpen] = React.useState(false);
   const [replyText, setReplyText] = React.useState<Record<string, string>>({});
 
-  const doubts = useList<Doubt>(["doubts", status], status === "ALL" ? "/doubts" : `/doubts?status=${status}`);
+  const doubtParams = new URLSearchParams({
+    ...(status !== "ALL" ? { status } : {}),
+    ...(search ? { search } : {}),
+    sort,
+  });
+  const doubts = useList<Doubt>(
+    ["doubts", status, search, sort],
+    `/doubts?${doubtParams.toString()}`,
+  );
   const subjects = useList<Subject>(["subjects", "all"], "/subjects", canAsk);
 
   const reply = useApiMutation(
@@ -53,11 +68,20 @@ export default function DoubtsPage() {
     <div>
       <PageHeader title="Doubt Desk" description={canReply ? "Answer student doubts and mark them resolved." : isParent ? "Ask a doubt on behalf of your child — teacher answers appear here and in notifications." : "Ask your teachers — answers appear here and in notifications."}
         action={canAsk ? <Button onClick={() => setAskOpen(true)}><Plus /> Ask a doubt</Button> : undefined} />
-      <div className="mb-4 flex flex-wrap gap-3">
+      <div className="mb-4 flex flex-wrap items-center gap-3">
+      <SearchInput value={search} onChange={setSearch} placeholder="Search doubts…" />
       <div className="w-52">
         <SelectField value={status} onChange={setStatus} placeholder="All doubts"
           options={[{ value: "ALL", label: "All doubts" }, ...["OPEN", "ANSWERED", "RESOLVED"].map((s) => ({ value: s, label: titleCase(s) }))]} />
       </div>
+      <div className="w-44">
+        <SortSelect value={sort} onChange={setSort} options={[
+          { value: "createdAt:desc", label: "Newest first" },
+          { value: "createdAt:asc", label: "Oldest first" },
+          { value: "status:asc", label: "Status" },
+        ]} />
+      </div>
+      <Badge variant="secondary">{(doubts.data ?? []).length} doubts</Badge>
       {isParent ? <ChildSwitcher value={childId} onChange={setChildId} kids={children} /> : null}
       </div>
 
@@ -83,6 +107,13 @@ export default function DoubtsPage() {
                     </div>
                     {d.body && d.body !== d.title ? <p className="mt-1 text-sm text-muted-foreground">{d.body}</p> : null}
                     <p className="mt-1 text-xs text-muted-foreground">{asker} · {fmtDateTime(d.createdAt)}</p>
+                    {canAsk || canDeleteAny ? (
+                      <div className="mt-2">
+                        <Button size="sm" variant="ghost" onClick={() => setDeleting(d)}>
+                          <Trash2 className="text-destructive" /> Delete doubt
+                        </Button>
+                      </div>
+                    ) : null}
 
                     {replies.length > 0 ? (
                       <ul className="mt-4 space-y-3 border-l-2 border-secondary pl-4">
@@ -129,6 +160,18 @@ export default function DoubtsPage() {
       )}
 
       <AskDialog open={askOpen} onOpenChange={setAskOpen} subjects={subjects.data ?? []} kids={isParent ? children : []} />
+      <ConfirmDialog open={Boolean(deleting)} onOpenChange={(o) => !o && setDeleting(null)}
+        title="Delete this doubt?"
+        description="The doubt and its replies will be removed. You will get an Undo option for a few seconds."
+        onConfirm={() => {
+          if (!deleting) return;
+          const target = deleting;
+          setDeleting(null);
+          deleteWithUndo({
+            label: "Doubt", qc, invalidate: [["doubts"]],
+            onConfirm: () => api(`/doubts/${target.id}`, { method: "DELETE" }),
+          });
+        }} />
     </div>
   );
 }

@@ -30,6 +30,7 @@ export function MarketingFooter() {
         <div>
           <p className="mb-3 font-semibold text-white">Support</p>
           <ul className="space-y-2 text-sm text-indigo-300">
+            <li><a href="mailto:adityapatil9355@gmail.com" className="hover:text-white">adityapatil9355@gmail.com</a></li>
             <li>Mon–Sat, 10am–7pm IST</li>
           </ul>
         </div>

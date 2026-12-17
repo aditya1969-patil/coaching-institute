@@ -4,7 +4,7 @@ import { useQueryClient } from "@tanstack/react-query";
 import { toast } from "sonner";
 import { Clock, Layers, Pencil, Plus, Trash2, UserMinus, UserPlus, Users } from "lucide-react";
 import {
-  ConfirmDialog, EmptyState, ErrorState, Field, LoadingCards, PageHeader, SearchInput, SelectField,
+  ConfirmDialog, EmptyState, ErrorState, Field, LoadingCards, PageHeader, SearchInput, SelectField, SortSelect,
 } from "@/components/common";
 import { Avatar, AvatarFallback } from "@/components/ui/avatar";
 import { Badge } from "@/components/ui/badge";
@@ -33,7 +33,17 @@ export default function BatchesPage() {
   const canWrite = role === "OWNER" || role === "ADMIN";
   const [dialog, setDialog] = React.useState<Batch | "new" | null>(null);
   const [manage, setManage] = React.useState<Batch | null>(null);
-  const batches = useList<Batch>(["batches"], "/batches");
+  const [search, setSearch] = React.useState("");
+  const [courseId, setCourseId] = React.useState("ALL");
+  const [mode, setMode] = React.useState("ALL");
+  const [sort, setSort] = React.useState("createdAt:asc");
+  const listParams = new URLSearchParams({
+    ...(search ? { search } : {}),
+    ...(courseId !== "ALL" ? { courseId } : {}),
+    ...(mode !== "ALL" ? { mode } : {}),
+    sort,
+  });
+  const batches = useList<Batch>(["batches", search, courseId, mode, sort], `/batches?${listParams.toString()}`);
   const courses = useList<Course>(["courses"], "/courses");
   const teachers = useList<Member>(["members", "TEACHER"], "/members?role=TEACHER", canWrite);
 
@@ -41,10 +51,30 @@ export default function BatchesPage() {
     <div>
       <PageHeader title="Batches" description="Class batches with capacity, room, mode and weekly days."
         action={canWrite ? <Button onClick={() => setDialog("new")}><Plus /> New batch</Button> : undefined} />
+      <div className="mb-4 flex flex-wrap items-center gap-3">
+        <SearchInput value={search} onChange={setSearch} placeholder="Search batch, course or room…" />
+        <div className="w-48">
+          <SelectField value={courseId} onChange={setCourseId} placeholder="All courses"
+            options={[{ value: "ALL", label: "All courses" }, ...(courses.data ?? []).map((c) => ({ value: c.id, label: c.name }))]} />
+        </div>
+        <div className="w-40">
+          <SelectField value={mode} onChange={setMode} placeholder="All modes"
+            options={[{ value: "ALL", label: "All modes" }, ...["OFFLINE", "ONLINE", "HYBRID"].map((m) => ({ value: m, label: titleCase(m) }))]} />
+        </div>
+        <div className="w-44">
+          <SortSelect value={sort} onChange={setSort} options={[
+            { value: "createdAt:asc", label: "Oldest first" },
+            { value: "name:asc", label: "Name A–Z" },
+            { value: "name:desc", label: "Name Z–A" },
+            { value: "startTime:asc", label: "Start time" },
+          ]} />
+        </div>
+        <Badge variant="secondary">{(batches.data ?? []).length} batches</Badge>
+      </div>
       {batches.isLoading ? <LoadingCards />
       : batches.isError ? <ErrorState message={(batches.error as Error)?.message} onRetry={() => batches.refetch()} />
       : (batches.data ?? []).length === 0 ? (
-        <EmptyState title="No batches yet" description="Create a batch for a course, then enrol students into it."
+        <EmptyState title={search || courseId !== "ALL" || mode !== "ALL" ? "No batches match" : "No batches yet"} description="Create a batch for a course, then enrol students into it."
           action={canWrite ? <Button onClick={() => setDialog("new")}><Plus /> New batch</Button> : undefined} />
       ) : (
         <div className="grid gap-5 md:grid-cols-2 xl:grid-cols-3">

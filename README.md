@@ -206,9 +206,12 @@ production). Paste client ID/secret into `apps/api/.env`.
    `render.yaml`). Fill env vars when prompted: `DATABASE_URL`, `CLIENT_URL`
    (your Vercel URL, set after step 3), plus any optional keys above.
    Build uses `npm ci --include=dev` because TypeScript types are dev
-   dependencies. After first deploy, run schema sync + seed once from your
-   machine with the production `DATABASE_URL`:
-   `npm run db:push` and `npm run db:seed`.
+   dependencies. The Render start command runs `prisma db push` before
+   starting the server, so additive schema changes apply automatically on
+   deploy (a destructive change fails the deploy rather than wiping data).
+   After first deploy, run the seed once from your machine with the
+   production `DATABASE_URL`:
+   `npm run db:seed`.
 3. **Web on Vercel:** Import repo, Root Directory `apps/web`, env
    `NEXT_PUBLIC_API_URL=https://<your-api>.onrender.com/api/v1` and
    `NEXT_PUBLIC_SOCKET_URL=https://<your-api>.onrender.com`.

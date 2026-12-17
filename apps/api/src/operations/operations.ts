@@ -15,12 +15,14 @@ import { existsSync, mkdirSync } from 'node:fs';
 import { readFile, writeFile } from 'node:fs/promises';
 import { extname, join } from 'node:path';
 import { v2 as cloudinary } from 'cloudinary';
-import { attendancePercentage, feeDayStart, feeDueCutoff, instituteCalendarDate, InstituteStatus, Plan, Role } from '@coaching/shared';
+import { attendancePercentage, feeDayStart, summarizeAttendance, feeDueCutoff, instituteCalendarDate, InstituteStatus, Plan, Role } from '@coaching/shared';
 import { PrismaService } from '../prisma/prisma.service';
 import { CurrentUser, NoTenant, Public, RequestUser, Roles, Tenant, TenantContext } from '../common/decorators';
 import { SuperAdminGuard } from '../common/guards';
+import { dateRangeWhere, ListQuery, pagedResult, parsePaging, parseSort, searchOr, searchTerm } from '../common/list';
+import { scopedBatchIds, visibleStudentIds } from '../common/scope';
 import { RealtimeService } from '../core/realtime.gateway';
-import { AuditService } from '../core/notifications.service';
+import { AuditService, auditSummary } from '../core/notifications.service';
 
 const Trim = () =>
   Transform(({ value }: any) => (typeof value === 'string' ? value.trim() : value));
@@ -80,7 +82,7 @@ export class OperationsService {
       data: { instituteId: t.instituteId, name: dto.name, phone: dto.phone || null, purpose: dto.purpose, whomToMeet: dto.whomToMeet },
     });
     this.realtime.changed(t.instituteId, 'visitors', 'created', v.id);
-    await this.audit.log(t.instituteId, user.id, 'CREATE', 'visitor', v.id);
+    await this.audit.log(t.instituteId, user.id, 'CREATE', 'visitor', v.id, { name: v.name, purpose: v.purpose });
     return v;
   }
   async updateVisitor(t: TenantContext, id: string, dto: VisitorDto) {
@@ -174,9 +176,10 @@ export class OperationsService {
       this.prisma.$queryRaw<{ dues: bigint | null; totalRemaining: bigint | null; overdue: bigint }[]>`
         SELECT
           SUM(CASE WHEN "dueDate" < ${feeDueCutoff(now)}
-                   THEN GREATEST("amount" - "paidAmount", 0) ELSE 0 END) AS "dues",
-          SUM(GREATEST("amount" - "paidAmount", 0)) AS "totalRemaining",
-          COUNT(CASE WHEN "dueDate" < ${feeDayStart(now)} AND "amount" > "paidAmount"
+                   THEN GREATEST("amount" + "lateFeeAmount" - "lateFeeWaived" - "paidAmount", 0) ELSE 0 END) AS "dues",
+          SUM(GREATEST("amount" + "lateFeeAmount" - "lateFeeWaived" - "paidAmount", 0)) AS "totalRemaining",
+          COUNT(CASE WHEN "dueDate" < ${feeDayStart(now)}
+                     AND "amount" + "lateFeeAmount" - "lateFeeWaived" > "paidAmount"
                      THEN 1 END) AS "overdue"
         FROM "FeeInstallment"
         WHERE "instituteId" = ${t.instituteId} AND "status"::text NOT IN ('PAID', 'WAIVED')`,
@@ -201,10 +204,10 @@ export class OperationsService {
         amount: monthlyByKey.get(key) ?? 0,
       });
     }
-    const attendanceTotal = attendanceGrouped.reduce((s, g) => s + g._count, 0);
-    const attendanceAbsent = attendanceGrouped.find((g) => g.status === 'ABSENT')?._count ?? 0;
-    const attendancePresent = attendanceTotal - attendanceAbsent;
-    const attendancePct = attendancePercentage(attendanceTotal, attendancePresent);
+    const attendanceCounts = summarizeAttendance(
+      attendanceGrouped.map((g) => ({ status: g.status, count: g._count })),
+    );
+    const attendancePct = attendanceCounts.percentage;
     return {
       students, teachers, batches, newEnquiries: enquiries,
       admissionsThisMonth: recentAdmissions,
@@ -221,51 +224,639 @@ export class OperationsService {
     };
   }
 
-  async exportCsv(t: TenantContext, type: string): Promise<string> {
-    const CAP = 10_000;
-    if (type === 'fees') {
-      const rows = await this.prisma.payment.findMany({
-        where: { instituteId: t.instituteId }, orderBy: { createdAt: 'desc' }, take: CAP,
-      });
-      const users = await this.prisma.user.findMany({ where: { id: { in: [...new Set(rows.map((r) => r.studentId))] } }, select: { id: true, name: true } });
-      const byId = new Map(users.map((u) => [u.id, u.name]));
-      return toSafeCsv(rows.map((r) => ({
-        receiptNo: r.receiptNo, student: byId.get(r.studentId) ?? '', amount: r.amount,
-        method: r.method, date: r.createdAt.toISOString(),
-      })));
+  /**
+   * Full reports (PR7 features chunk 2). One role-scoped payload:
+   *  - Owner/Admin: every section.
+   *  - Receptionist: fees + enquiries/admissions + student strength only
+   *    (no academics — same boundary as PR7).
+   *  - Teacher: academics for own batches only, never fee figures.
+   *  - Student/Parent: blocked at the route (no institute reports).
+   * Date range is institute-calendar days (Asia/Kolkata); default is the
+   * last 6 institute months including the current one. Figures reconcile
+   * with the source pages: outstanding/dues use the PR3/PR6 derived
+   * definitions, attendance % is null (never a fake 0/100) with no data.
+   * Dues aging and strength are "as of today" snapshots, not range-bound.
+   */
+  async reports(t: TenantContext, user: RequestUser, q: { from?: string; to?: string } = {}) {
+    if (![Role.OWNER, Role.ADMIN, Role.RECEPTIONIST, Role.TEACHER].includes(t.role)) {
+      throw new ForbiddenException('You cannot view institute reports');
     }
+    const IST_MS = 5.5 * 3600 * 1000;
+    const dayRe = /^\d{4}-\d{2}-\d{2}$/;
+    const today = instituteCalendarDate(new Date());
+    const [ty, tm] = today.split('-').map(Number);
+    const defFrom = new Date(Date.UTC(ty, tm - 6, 1)).toISOString().slice(0, 10);
+    const from = q.from ?? defFrom;
+    const to = q.to ?? today;
+    if (!dayRe.test(from) || !dayRe.test(to)) {
+      throw new BadRequestException('from/to must be YYYY-MM-DD dates');
+    }
+    const fromDay = new Date(`${from}T00:00:00.000Z`); // calendar-date fields
+    const toDayExcl = new Date(new Date(`${to}T00:00:00.000Z`).getTime() + 864e5);
+    if (Number.isNaN(fromDay.getTime()) || Number.isNaN(toDayExcl.getTime()) || fromDay >= toDayExcl) {
+      throw new BadRequestException('from must be on or before to');
+    }
+    if (toDayExcl.getTime() - fromDay.getTime() > 732 * 864e5) {
+      throw new BadRequestException('Report range cannot exceed 24 months');
+    }
+    // Instant fields (createdAt etc.): IST midnight = 18:30 UTC previous day.
+    const fromAt = new Date(fromDay.getTime() - IST_MS);
+    const toAt = new Date(toDayExcl.getTime() - IST_MS);
+    const monthKey = (d: Date) => instituteCalendarDate(d).slice(0, 7);
+    const monthLabel = (key: string) =>
+      new Date(`${key}-01T00:00:00.000Z`).toLocaleString('en-IN', { month: 'short', year: '2-digit', timeZone: 'UTC' });
+    const months: string[] = [];
+    for (let cur = from.slice(0, 7); cur <= to.slice(0, 7);) {
+      months.push(cur);
+      const [y, m] = cur.split('-').map(Number);
+      cur = new Date(Date.UTC(y, m, 1)).toISOString().slice(0, 7);
+    }
+    const canFees = [Role.OWNER, Role.ADMIN, Role.RECEPTIONIST].includes(t.role);
+    const canAcademics = [Role.OWNER, Role.ADMIN, Role.TEACHER].includes(t.role);
+    const scope = t.role === Role.TEACHER ? await scopedBatchIds(this.prisma, user, t) : null;
+    const batchWhere = scope ? { batchId: { in: scope } } : {};
+    const out: Record<string, unknown> = {
+      range: { from, to },
+      role: t.role,
+      sections: {
+        fees: canFees, enquiries: canFees, strength: true, academics: canAcademics,
+      },
+    };
+
+    // Shared lookups: courses, batches, enrollments (strength + attribution).
+    const [courses, batches, enrollments, activeStudents] = await Promise.all([
+      this.prisma.course.findMany({ where: { instituteId: t.instituteId }, select: { id: true, name: true } }),
+      this.prisma.batch.findMany({
+        where: { instituteId: t.instituteId, ...(scope ? { id: { in: scope } } : {}) },
+        select: { id: true, name: true, courseId: true, isActive: true },
+      }),
+      this.prisma.enrollment.findMany({
+        where: { instituteId: t.instituteId, ...(scope ? { batchId: { in: scope } } : {}) },
+        select: { studentId: true, batchId: true, createdAt: true },
+        orderBy: { createdAt: 'asc' },
+      }),
+      this.prisma.membership.findMany({
+        where: { instituteId: t.instituteId, role: 'STUDENT', status: 'ACTIVE' },
+        select: { userId: true },
+      }),
+    ]);
+    const courseName = new Map(courses.map((c) => [c.id, c.name]));
+    const batchById = new Map(batches.map((b) => [b.id, b]));
+    const activeIds = new Set(activeStudents.map((s) => s.userId));
+    // A student's primary batch = earliest enrollment (payment attribution
+    // and per-batch strength never double-count a student).
+    const primaryBatch = new Map<string, string>();
+    for (const e of enrollments) if (!primaryBatch.has(e.studentId)) primaryBatch.set(e.studentId, e.batchId);
+
+    // Student strength (snapshot): active students per course/batch.
+    {
+      const perBatch = new Map<string, number>();
+      const perCourse = new Map<string, number>();
+      let unassigned = 0;
+      for (const id of activeIds) {
+        const bid = primaryBatch.get(id);
+        const batch = bid ? batchById.get(bid) : undefined;
+        if (!batch) { if (!scope) unassigned += 1; continue; }
+        perBatch.set(batch.id, (perBatch.get(batch.id) ?? 0) + 1);
+        perCourse.set(batch.courseId, (perCourse.get(batch.courseId) ?? 0) + 1);
+      }
+      out.strength = {
+        totalStudents: scope ? [...perBatch.values()].reduce((a, b) => a + b, 0) : activeIds.size,
+        unassigned,
+        byCourse: [...perCourse.entries()]
+          .map(([id, students]) => ({ course: courseName.get(id) ?? 'Unknown course', students }))
+          .sort((a, b) => b.students - a.students),
+        byBatch: batches
+          .map((b) => ({
+            batch: b.name, course: courseName.get(b.courseId) ?? '',
+            students: perBatch.get(b.id) ?? 0, isActive: b.isActive,
+          }))
+          .sort((a, b) => b.students - a.students),
+      };
+    }
+
+    if (canFees) {
+      const now = new Date();
+      const [payments, installments, enquiries, admissions] = await Promise.all([
+        this.prisma.payment.findMany({
+          where: { instituteId: t.instituteId, createdAt: { gte: fromAt, lt: toAt } },
+          select: {
+            amount: true, method: true, createdAt: true, studentId: true,
+            installment: { select: { courseId: true } },
+          },
+        }),
+        this.prisma.feeInstallment.findMany({
+          where: { instituteId: t.instituteId, status: { notIn: ['PAID', 'WAIVED'] as any } },
+          select: { amount: true, paidAmount: true, dueDate: true, courseId: true, studentId: true, lateFeeAmount: true, lateFeeWaived: true },
+        }),
+        this.prisma.enquiry.findMany({
+          where: { instituteId: t.instituteId, createdAt: { gte: fromAt, lt: toAt } },
+          select: { status: true, source: true, courseId: true, createdAt: true },
+        }),
+        this.prisma.membership.findMany({
+          where: { instituteId: t.instituteId, role: 'STUDENT', createdAt: { gte: fromAt, lt: toAt } },
+          select: { createdAt: true },
+        }),
+      ]);
+      const byMonth = new Map(months.map((m) => [m, 0]));
+      const byCourse = new Map<string, number>();
+      const byBatch = new Map<string, number>();
+      const byMethod = new Map<string, number>();
+      let collected = 0;
+      for (const p of payments) {
+        collected += p.amount;
+        const mk = monthKey(p.createdAt);
+        if (byMonth.has(mk)) byMonth.set(mk, (byMonth.get(mk) ?? 0) + p.amount);
+        const cName = p.installment?.courseId ? courseName.get(p.installment.courseId) : undefined;
+        byCourse.set(cName ?? 'No course', (byCourse.get(cName ?? 'No course') ?? 0) + p.amount);
+        const bid = primaryBatch.get(p.studentId);
+        const bName = bid ? batchById.get(bid)?.name : undefined;
+        byBatch.set(bName ?? 'Unassigned', (byBatch.get(bName ?? 'Unassigned') ?? 0) + p.amount);
+        byMethod.set(p.method, (byMethod.get(p.method) ?? 0) + p.amount);
+      }
+      // Dues aging (snapshot, derived status — PR3/PR6 definitions):
+      // outstanding = due today or earlier; future stays separate.
+      const dayStart = feeDayStart(now).getTime();
+      const dueCutoff = feeDueCutoff(now).getTime();
+      const aging = [
+        { bucket: 'Due today', amount: 0, count: 0 },
+        { bucket: 'Overdue 1–30 days', amount: 0, count: 0 },
+        { bucket: 'Overdue 31–60 days', amount: 0, count: 0 },
+        { bucket: 'Overdue 61–90 days', amount: 0, count: 0 },
+        { bucket: 'Overdue 90+ days', amount: 0, count: 0 },
+        { bucket: 'Future installments', amount: 0, count: 0 },
+      ];
+      let outstanding = 0;
+      let totalRemaining = 0;
+      const duesByCourse = new Map<string, number>();
+      for (const i of installments) {
+        const balance = Math.max(0, i.amount + (i.lateFeeAmount ?? 0) - (i.lateFeeWaived ?? 0) - i.paidAmount);
+        if (balance <= 0) continue;
+        totalRemaining += balance;
+        const due = new Date(i.dueDate).getTime();
+        let idx: number;
+        if (due >= dueCutoff) idx = 5;
+        else if (due >= dayStart) idx = 0;
+        else {
+          const days = Math.floor((dayStart - due) / 864e5);
+          idx = days <= 30 ? 1 : days <= 60 ? 2 : days <= 90 ? 3 : 4;
+        }
+        aging[idx].amount += balance;
+        aging[idx].count += 1;
+        if (idx < 5) {
+          outstanding += balance;
+          const cName = i.courseId ? courseName.get(i.courseId) : undefined;
+          duesByCourse.set(cName ?? 'No course', (duesByCourse.get(cName ?? 'No course') ?? 0) + balance);
+        }
+      }
+      out.fees = {
+        collectedInRange: collected,
+        paymentsInRange: payments.length,
+        outstanding,
+        totalRemaining,
+        collectionsByMonth: months.map((m) => ({ month: monthLabel(m), amount: byMonth.get(m) ?? 0 })),
+        collectionsByCourse: [...byCourse.entries()].map(([course, amount]) => ({ course, amount })).sort((a, b) => b.amount - a.amount),
+        collectionsByBatch: [...byBatch.entries()].map(([batch, amount]) => ({ batch, amount })).sort((a, b) => b.amount - a.amount),
+        collectionsByMethod: [...byMethod.entries()].map(([method, amount]) => ({ method, amount })).sort((a, b) => b.amount - a.amount),
+        duesAging: aging,
+        duesByCourse: [...duesByCourse.entries()].map(([course, amount]) => ({ course, amount })).sort((a, b) => b.amount - a.amount),
+      };
+      const byStatus = new Map<string, number>();
+      const bySource = new Map<string, { total: number; converted: number }>();
+      const admByMonth = new Map(months.map((m) => [m, 0]));
+      for (const e of enquiries) {
+        byStatus.set(e.status, (byStatus.get(e.status) ?? 0) + 1);
+        const src = e.source?.trim() || 'Not recorded';
+        const cur = bySource.get(src) ?? { total: 0, converted: 0 };
+        cur.total += 1;
+        if (e.status === 'CONVERTED') cur.converted += 1;
+        bySource.set(src, cur);
+      }
+      for (const a of admissions) {
+        const mk = monthKey(a.createdAt);
+        if (admByMonth.has(mk)) admByMonth.set(mk, (admByMonth.get(mk) ?? 0) + 1);
+      }
+      const converted = byStatus.get('CONVERTED') ?? 0;
+      out.enquiries = {
+        totalInRange: enquiries.length,
+        converted,
+        conversionPercent: enquiries.length ? Math.round((converted / enquiries.length) * 100) : null,
+        admissionsInRange: admissions.length,
+        admissionsByMonth: months.map((m) => ({ month: monthLabel(m), admissions: admByMonth.get(m) ?? 0 })),
+        byStatus: [...byStatus.entries()].map(([status, count]) => ({ status, count })),
+        bySource: [...bySource.entries()]
+          .map(([source, v]) => ({
+            source, total: v.total, converted: v.converted,
+            conversionPercent: v.total ? Math.round((v.converted / v.total) * 100) : null,
+          }))
+          .sort((a, b) => b.total - a.total),
+      };
+    }
+
+    if (canAcademics) {
+      const [records, attempts, homework, submissions] = await Promise.all([
+        this.prisma.attendanceRecord.findMany({
+          where: {
+            instituteId: t.instituteId,
+            session: { ...batchWhere, date: { gte: fromDay, lt: toDayExcl } },
+          },
+          select: {
+            studentId: true, status: true,
+            session: { select: { batchId: true, date: true } },
+          },
+        }),
+        this.prisma.testAttempt.findMany({
+          where: {
+            instituteId: t.instituteId, submittedAt: { gte: fromAt, lt: toAt },
+            ...(scope ? { test: { batchId: { in: scope } } } : {}),
+          },
+          select: {
+            studentId: true, score: true, maxScore: true,
+            test: { select: { id: true, title: true, batchId: true } },
+          },
+        }),
+        this.prisma.homework.findMany({
+          where: {
+            instituteId: t.instituteId, deletedAt: null, ...batchWhere,
+            createdAt: { gte: fromAt, lt: toAt },
+          },
+          select: { id: true, batchId: true },
+        }),
+        this.prisma.homeworkSubmission.findMany({
+          where: { instituteId: t.instituteId, submittedAt: { gte: fromAt, lt: toAt } },
+          select: { homeworkId: true, studentId: true, marks: true },
+        }),
+      ]);
+      // Attendance: PRESENT+LATE present; LEAVE/HOLIDAY excluded from the
+      // denominator (summarizeAttendance definition, PR7 chunk 4).
+      const tally = () => ({ total: 0, present: 0, leave: 0 });
+      const attAll = tally();
+      const attBatch = new Map<string, ReturnType<typeof tally>>();
+      const attStudent = new Map<string, ReturnType<typeof tally>>();
+      const attMonth = new Map(months.map((m) => [m, tally()]));
+      for (const r of records) {
+        const isLeave = r.status === 'LEAVE';
+        const present = r.status === 'PRESENT' || r.status === 'LATE' ? 1 : 0;
+        for (const bucket of [attAll,
+          attBatch.get(r.session.batchId) ?? attBatch.set(r.session.batchId, tally()).get(r.session.batchId)!,
+          attStudent.get(r.studentId) ?? attStudent.set(r.studentId, tally()).get(r.studentId)!]) {
+          if (isLeave) bucket.leave += 1;
+          else { bucket.total += 1; bucket.present += present; }
+        }
+        const mk = new Date(r.session.date).toISOString().slice(0, 7);
+        const mb = attMonth.get(mk);
+        if (mb) {
+          if (isLeave) mb.leave += 1;
+          else { mb.total += 1; mb.present += present; }
+        }
+      }
+      const pct = (b: { total: number; present: number }) => attendancePercentage(b.total, b.present);
+      const studentIds = [...new Set([
+        ...attStudent.keys(), ...attempts.map((a) => a.studentId),
+      ])];
+      const users = studentIds.length
+        ? await this.prisma.user.findMany({ where: { id: { in: studentIds } }, select: { id: true, name: true } })
+        : [];
+      const nameOf = new Map(users.map((u) => [u.id, u.name]));
+      const studentAtt = [...attStudent.entries()]
+        .map(([id, b]) => ({
+          student: nameOf.get(id) ?? 'Unknown', total: b.total, present: b.present,
+          percent: pct(b),
+          batch: batchById.get(primaryBatch.get(id) ?? '')?.name ?? '',
+        }))
+        .sort((a, b) => (a.percent ?? 101) - (b.percent ?? 101));
+      // Tests: batch averages + top/bottom students by average %.
+      const testBatch = new Map<string, { attempts: number; pctSum: number }>();
+      const testStudent = new Map<string, { attempts: number; pctSum: number }>();
+      let scoredAttempts = 0;
+      let pctTotal = 0;
+      for (const a of attempts) {
+        if (a.score === null || !a.maxScore) continue;
+        const p = (a.score / a.maxScore) * 100;
+        scoredAttempts += 1; pctTotal += p;
+        const bKey = a.test.batchId ?? 'institute';
+        const bb = testBatch.get(bKey) ?? { attempts: 0, pctSum: 0 };
+        bb.attempts += 1; bb.pctSum += p; testBatch.set(bKey, bb);
+        const sb = testStudent.get(a.studentId) ?? { attempts: 0, pctSum: 0 };
+        sb.attempts += 1; sb.pctSum += p; testStudent.set(a.studentId, sb);
+      }
+      const studentTests = [...testStudent.entries()]
+        .map(([id, v]) => ({
+          student: nameOf.get(id) ?? 'Unknown', attempts: v.attempts,
+          averagePercent: Math.round(v.pctSum / v.attempts),
+        }))
+        .sort((a, b) => b.averagePercent - a.averagePercent);
+      // Homework completion: submissions against expected (batch strength;
+      // institute-wide homework expects every active student).
+      const hwIds = new Set(homework.map((h) => h.id));
+      const subsInRange = submissions.filter((s) => hwIds.has(s.homeworkId));
+      const batchStrength = new Map<string, number>();
+      for (const id of activeIds) {
+        const bid = primaryBatch.get(id);
+        if (bid) batchStrength.set(bid, (batchStrength.get(bid) ?? 0) + 1);
+      }
+      let expected = 0;
+      const hwBatch = new Map<string, { assigned: number; expected: number; submitted: number }>();
+      for (const h of homework) {
+        const exp = h.batchId ? (batchStrength.get(h.batchId) ?? 0) : activeIds.size;
+        expected += exp;
+        const key = h.batchId ?? 'institute';
+        const cur = hwBatch.get(key) ?? { assigned: 0, expected: 0, submitted: 0 };
+        cur.assigned += 1; cur.expected += exp; hwBatch.set(key, cur);
+      }
+      const hwBatchOf = new Map(homework.map((h) => [h.id, h.batchId ?? 'institute']));
+      for (const s of subsInRange) {
+        const cur = hwBatch.get(hwBatchOf.get(s.homeworkId) ?? 'institute');
+        if (cur) cur.submitted += 1;
+      }
+      out.academics = {
+        attendance: {
+          percent: pct(attAll), total: attAll.total, present: attAll.present, leave: attAll.leave,
+          byBatch: [...attBatch.entries()].map(([id, b]) => ({
+            batch: batchById.get(id)?.name ?? 'Unknown batch',
+            total: b.total, present: b.present, leave: b.leave, percent: pct(b),
+          })).sort((a, b) => (a.percent ?? 101) - (b.percent ?? 101)),
+          byMonth: months.map((m) => ({
+            month: monthLabel(m), percent: pct(attMonth.get(m)!), total: attMonth.get(m)!.total,
+          })),
+          lowestStudents: studentAtt.slice(0, 10),
+        },
+        tests: {
+          attempts: attempts.length,
+          scoredAttempts,
+          averagePercent: scoredAttempts ? Math.round(pctTotal / scoredAttempts) : null,
+          byBatch: [...testBatch.entries()].map(([id, v]) => ({
+            batch: id === 'institute' ? 'Institute-wide tests' : batchById.get(id)?.name ?? 'Unknown batch',
+            attempts: v.attempts, averagePercent: Math.round(v.pctSum / v.attempts),
+          })).sort((a, b) => b.averagePercent - a.averagePercent),
+          topStudents: studentTests.slice(0, 5),
+          bottomStudents: studentTests.slice(-5).reverse(),
+        },
+        homework: {
+          assigned: homework.length,
+          submitted: subsInRange.length,
+          expected,
+          completionPercent: expected ? Math.min(100, Math.round((subsInRange.length / expected) * 100)) : null,
+          graded: subsInRange.filter((s) => s.marks !== null).length,
+          byBatch: [...hwBatch.entries()].map(([id, v]) => ({
+            batch: id === 'institute' ? 'Institute-wide' : batchById.get(id)?.name ?? 'Unknown batch',
+            assigned: v.assigned, expected: v.expected, submitted: v.submitted,
+            completionPercent: v.expected ? Math.min(100, Math.round((v.submitted / v.expected) * 100)) : null,
+          })),
+        },
+      };
+    }
+    return out;
+  }
+
+  /**
+   * CSV export (PR7 features chunk 1). Types: students, fees (payments),
+   * dues (installments with balance), enquiries, attendance, members.
+   * Filters mirror the list pages (search/status/batch/course/date) and
+   * role scoping is enforced here, not just in the UI: a teacher exports
+   * only own-batch students/attendance and never fee figures; enquiries
+   * and fees are front-desk/admin data.
+   */
+  async exportCsv(
+    t: TenantContext, user: RequestUser, type: string,
+    q: { search?: string; status?: string; batchId?: string; courseId?: string; role?: string; from?: string; to?: string } = {},
+  ): Promise<string> {
+    const CAP = 10_000;
+    // Report-section CSVs (chunk 2): same numbers as GET /reports/full,
+    // same role scoping because they are built from reports() itself.
+    if (type.startsWith('report-')) {
+      const r: any = await this.reports(t, user, { from: q.from, to: q.to });
+      const need = (section: unknown) => {
+        if (!section) throw new ForbiddenException('You cannot export this report');
+        return section as any;
+      };
+      switch (type) {
+        case 'report-fees-monthly':
+          return toSafeCsv(need(r.fees).collectionsByMonth, ['month', 'amount']);
+        case 'report-fees-course':
+          return toSafeCsv(need(r.fees).collectionsByCourse, ['course', 'amount']);
+        case 'report-fees-batch':
+          return toSafeCsv(need(r.fees).collectionsByBatch, ['batch', 'amount']);
+        case 'report-dues-aging':
+          return toSafeCsv(need(r.fees).duesAging, ['bucket', 'amount', 'count']);
+        case 'report-enquiries-source':
+          return toSafeCsv(need(r.enquiries).bySource, ['source', 'total', 'converted', 'conversionPercent']);
+        case 'report-admissions-monthly':
+          return toSafeCsv(need(r.enquiries).admissionsByMonth, ['month', 'admissions']);
+        case 'report-strength-batch':
+          return toSafeCsv(need(r.strength).byBatch, ['batch', 'course', 'students', 'isActive']);
+        case 'report-attendance-batch':
+          return toSafeCsv(need(r.academics).attendance.byBatch, ['batch', 'total', 'present', 'percent']);
+        case 'report-attendance-monthly':
+          return toSafeCsv(need(r.academics).attendance.byMonth, ['month', 'percent', 'total']);
+        case 'report-tests-batch':
+          return toSafeCsv(need(r.academics).tests.byBatch, ['batch', 'attempts', 'averagePercent']);
+        case 'report-homework-batch':
+          return toSafeCsv(need(r.academics).homework.byBatch, ['batch', 'assigned', 'expected', 'submitted', 'completionPercent']);
+        default:
+          throw new BadRequestException('Unknown report export type');
+      }
+    }
+    const term = searchTerm(q.search);
+    const userSearch = term
+      ? { OR: [{ name: { contains: term, mode: 'insensitive' as const } }, { email: { contains: term, mode: 'insensitive' as const } }, { phone: { contains: term } }] }
+      : undefined;
     if (type === 'students') {
+      const visible = await visibleStudentIds(this.prisma, user, t);
+      let ids = visible ?? undefined;
+      if (q.batchId || q.courseId) {
+        const enr = await this.prisma.enrollment.findMany({
+          where: { instituteId: t.instituteId, ...(q.batchId ? { batchId: q.batchId } : {}), ...(q.courseId ? { batch: { courseId: q.courseId } } : {}) },
+          select: { studentId: true },
+        });
+        const inScope = enr.map((e) => e.studentId);
+        ids = ids ? ids.filter((id) => inScope.includes(id)) : inScope;
+      }
       const members = await this.prisma.membership.findMany({
-        where: { instituteId: t.instituteId, role: 'STUDENT' }, include: { user: true }, take: CAP,
+        where: {
+          instituteId: t.instituteId, role: 'STUDENT',
+          ...(q.status ? { status: q.status as any } : {}),
+          ...(ids ? { userId: { in: ids } } : {}),
+          ...(userSearch ? { user: userSearch } : {}),
+        },
+        include: { user: { select: { id: true, name: true, email: true, phone: true } } },
+        orderBy: { createdAt: 'asc' }, take: CAP,
       });
+      const enrollments = await this.prisma.enrollment.findMany({
+        where: { instituteId: t.instituteId, studentId: { in: members.map((m) => m.userId) } },
+        include: { batch: { select: { name: true, course: { select: { name: true } } } } },
+      });
+      const byStudent = new Map<string, { batches: string[]; courses: string[] }>();
+      for (const e of enrollments) {
+        const cur = byStudent.get(e.studentId) ?? { batches: [], courses: [] };
+        cur.batches.push(e.batch.name);
+        if (e.batch.course?.name && !cur.courses.includes(e.batch.course.name)) cur.courses.push(e.batch.course.name);
+        byStudent.set(e.studentId, cur);
+      }
       return toSafeCsv(members.map((m) => ({
         name: m.user.name, email: m.user.email, phone: m.user.phone ?? '', status: m.status,
-        joinedAt: m.createdAt.toISOString(),
-      })));
+        course: byStudent.get(m.userId)?.courses.join('; ') ?? '',
+        batch: byStudent.get(m.userId)?.batches.join('; ') ?? '',
+        joinedAt: m.createdAt.toISOString().slice(0, 10),
+      })), ['name', 'email', 'phone', 'status', 'course', 'batch', 'joinedAt']);
+    }
+    if (type === 'members') {
+      if (![Role.OWNER, Role.ADMIN, Role.TEACHER].includes(t.role)) {
+        throw new ForbiddenException('You cannot export members');
+      }
+      const rows = await this.prisma.membership.findMany({
+        where: {
+          instituteId: t.instituteId,
+          ...(q.role ? { role: q.role as any } : {}),
+          ...(q.status ? { status: q.status as any } : {}),
+          ...(userSearch ? { user: userSearch } : {}),
+        },
+        include: { user: { select: { id: true, name: true, email: true, phone: true } } },
+        orderBy: { createdAt: 'asc' }, take: CAP,
+      });
+      const staff = ['OWNER', 'ADMIN', 'RECEPTIONIST', 'TEACHER'];
+      return toSafeCsv(rows.map((m) => {
+        // Same PII rule as the members list: teacher sees contact details
+        // only for staff and themselves.
+        const canSeePii = [Role.OWNER, Role.ADMIN].includes(t.role) || m.userId === user.id || staff.includes(m.role);
+        return {
+          name: m.user.name, email: canSeePii ? m.user.email : '', phone: canSeePii ? (m.user.phone ?? '') : '',
+          role: m.role, status: m.status, joinedAt: m.createdAt.toISOString().slice(0, 10),
+        };
+      }), ['name', 'email', 'phone', 'role', 'status', 'joinedAt']);
+    }
+    if (type === 'enquiries') {
+      if (![Role.OWNER, Role.ADMIN, Role.RECEPTIONIST].includes(t.role)) {
+        throw new ForbiddenException('You cannot export enquiries');
+      }
+      const rows = await this.prisma.enquiry.findMany({
+        where: {
+          instituteId: t.instituteId,
+          ...(q.status ? { status: q.status as any } : {}),
+          ...(q.courseId ? { courseId: q.courseId } : {}),
+          ...(dateRangeWhere('createdAt', q.from, q.to) ?? {}),
+          ...(term ? { OR: searchOr(term, ['name', 'phone', 'email']) } : {}),
+        },
+        include: { course: { select: { name: true } } },
+        orderBy: { createdAt: 'desc' }, take: CAP,
+      });
+      return toSafeCsv(rows.map((r) => ({
+        name: r.name, phone: r.phone, email: r.email ?? '', course: r.course?.name ?? '',
+        status: r.status, source: r.source ?? '', followUpAt: r.followUpAt?.toISOString().slice(0, 10) ?? '',
+        createdAt: r.createdAt.toISOString().slice(0, 10),
+      })), ['name', 'phone', 'email', 'course', 'status', 'source', 'followUpAt', 'createdAt']);
+    }
+    if (type === 'fees' || type === 'dues') {
+      if (![Role.OWNER, Role.ADMIN, Role.RECEPTIONIST].includes(t.role)) {
+        throw new ForbiddenException('You cannot export fee data');
+      }
+      let studentIds: string[] | undefined;
+      if (term) {
+        const users = await this.prisma.user.findMany({ where: userSearch, select: { id: true }, take: 1000 });
+        studentIds = users.map((u) => u.id);
+      }
+      if (type === 'fees') {
+        const rows = await this.prisma.payment.findMany({
+          where: {
+            instituteId: t.instituteId,
+            ...(studentIds ? { studentId: { in: studentIds } } : {}),
+            ...(dateRangeWhere('createdAt', q.from, q.to) ?? {}),
+          },
+          orderBy: { createdAt: 'desc' }, take: CAP,
+        });
+        const users = await this.prisma.user.findMany({ where: { id: { in: [...new Set(rows.map((r) => r.studentId))] } }, select: { id: true, name: true, phone: true } });
+        const byId = new Map(users.map((u) => [u.id, u]));
+        return toSafeCsv(rows.map((r) => ({
+          receiptNo: r.receiptNo, student: byId.get(r.studentId)?.name ?? '', phone: byId.get(r.studentId)?.phone ?? '',
+          amount: r.amount, method: r.method, date: r.createdAt.toISOString().slice(0, 10),
+        })), ['receiptNo', 'student', 'phone', 'amount', 'method', 'date']);
+      }
+      const rows = await this.prisma.feeInstallment.findMany({
+        where: {
+          instituteId: t.instituteId, status: { notIn: ['PAID', 'WAIVED'] as any },
+          ...(studentIds ? { studentId: { in: studentIds } } : {}),
+          ...(dateRangeWhere('dueDate', q.from, q.to) ?? {}),
+        },
+        orderBy: { dueDate: 'asc' }, take: CAP,
+      });
+      const users = await this.prisma.user.findMany({ where: { id: { in: [...new Set(rows.map((r) => r.studentId))] } }, select: { id: true, name: true, phone: true } });
+      const byId = new Map(users.map((u) => [u.id, u]));
+      return toSafeCsv(
+        rows
+          .map((r) => ({ r, balance: Math.max(0, r.amount + (r.lateFeeAmount ?? 0) - (r.lateFeeWaived ?? 0) - r.paidAmount) }))
+          .filter(({ balance }) => balance > 0)
+          .map(({ r, balance }) => ({
+            student: byId.get(r.studentId)?.name ?? '', phone: byId.get(r.studentId)?.phone ?? '',
+            amount: r.amount, lateFee: Math.max(0, (r.lateFeeAmount ?? 0) - (r.lateFeeWaived ?? 0)),
+            discount: r.discount, paid: r.paidAmount, balance,
+            dueDate: r.dueDate.toISOString().slice(0, 10), status: r.status,
+          })),
+        ['student', 'phone', 'amount', 'lateFee', 'discount', 'paid', 'balance', 'dueDate', 'status'],
+      );
     }
     if (type === 'attendance') {
+      const scope = await scopedBatchIds(this.prisma, user, t);
+      const visible = await visibleStudentIds(this.prisma, user, t);
+      let studentIds = visible ?? undefined;
+      if (term) {
+        const users = await this.prisma.user.findMany({ where: { name: { contains: term, mode: 'insensitive' } }, select: { id: true }, take: 1000 });
+        const found = users.map((u) => u.id);
+        studentIds = studentIds ? studentIds.filter((id) => found.includes(id)) : found;
+      }
       const rows = await this.prisma.attendanceRecord.findMany({
-        where: { instituteId: t.instituteId },
+        where: {
+          instituteId: t.instituteId,
+          ...(studentIds ? { studentId: { in: studentIds } } : {}),
+          ...(q.status ? { status: q.status as any } : {}),
+          session: {
+            ...(q.batchId ? { batchId: q.batchId } : scope ? { batchId: { in: scope } } : {}),
+            ...(dateRangeWhere('date', q.from, q.to)?.date ? { date: dateRangeWhere('date', q.from, q.to)!.date } : {}),
+          },
+        },
         include: { session: { include: { batch: { select: { name: true } } } } },
-        orderBy: { createdAt: 'desc' }, take: CAP,
+        orderBy: { session: { date: 'desc' } }, take: CAP,
       });
       const users = await this.prisma.user.findMany({ where: { id: { in: [...new Set(rows.map((r) => r.studentId))] } }, select: { id: true, name: true } });
       const byId = new Map(users.map((u) => [u.id, u.name]));
       return toSafeCsv(rows.map((r) => ({
         student: byId.get(r.studentId) ?? '', batch: r.session.batch.name,
         date: r.session.date.toISOString().slice(0, 10), status: r.status,
-      })));
+      })), ['student', 'batch', 'date', 'status']);
     }
-    throw new BadRequestException('type must be fees, students or attendance');
+    throw new BadRequestException('type must be students, members, enquiries, fees, dues or attendance');
   }
 
-  auditList(t: TenantContext, limit?: string, offset?: string) {
-    return this.prisma.auditLog.findMany({
-      where: { instituteId: t.instituteId },
-      include: { actor: { select: { id: true, name: true, email: true } } },
-      orderBy: { createdAt: 'desc' },
-      ...page(limit, offset, 200),
-    });
+  async auditList(t: TenantContext, limit?: string, offset?: string, q: ListQuery & { action?: string; resource?: string; actorId?: string; from?: string; to?: string } = {}) {
+    const paging = parsePaging({ ...q, limit, offset }, 200, 200);
+    const term = searchTerm(q.search);
+    const where: any = {
+      instituteId: t.instituteId,
+      ...(q.action ? { action: q.action } : {}),
+      ...(q.resource ? { resource: q.resource } : {}),
+      ...(q.actorId ? { actorId: q.actorId } : {}),
+      ...(dateRangeWhere('createdAt', q.from, q.to) ?? {}),
+      ...(term ? { OR: [...searchOr(term, ['action', 'resource'])!, { actor: { name: { contains: term, mode: 'insensitive' } } }, { actor: { email: { contains: term, mode: 'insensitive' } } }] } : {}),
+    };
+    const orderBy = parseSort(q.sort, {
+      createdAt: (dir) => ({ createdAt: dir }),
+      action: (dir) => ({ action: dir }),
+      resource: (dir) => ({ resource: dir }),
+    }, { createdAt: 'desc' });
+    const [rows, total] = await Promise.all([
+      this.prisma.auditLog.findMany({
+        where,
+        include: { actor: { select: { id: true, name: true, email: true } } },
+        orderBy, take: paging.take, skip: paging.skip,
+      }),
+      paging.paged ? this.prisma.auditLog.count({ where }) : Promise.resolve(0),
+    ]);
+    // Readable detail on every row — stored summary for new entries,
+    // derived on read for rows written before summaries existed.
+    const withDetails = rows.map((r: any) => ({
+      ...r,
+      details: auditSummary(r.action, r.resource, r.metadata),
+    }));
+    return pagedResult(withDetails, total, paging);
   }
 
   // Push (PWA-05/06, FORM-24): endpoint must be https with real keys, the
@@ -360,15 +951,17 @@ export class OperationsService {
  * non-space character is =, +, -, @, | or % gets a leading apostrophe so
  * spreadsheet apps treat it as text, not a formula.
  */
-export function toSafeCsv(rows: Record<string, unknown>[]): string {
-  if (!rows.length) return '';
-  const headers = Object.keys(rows[0]);
+export function toSafeCsv(rows: Record<string, unknown>[], headers?: string[]): string {
+  const cols = headers ?? (rows.length ? Object.keys(rows[0]) : []);
+  // UTF-8 BOM so Excel opens Hindi/₹ text correctly instead of mojibake;
+  // an empty export still carries its header row.
+  if (!rows.length) return '\uFEFF' + cols.join(',');
   const esc = (v: unknown) => {
     let s = String(v ?? '');
     if (/^\s*[=+\-@|%]/.test(s) || /^[\t\r]/.test(s)) s = `'${s}`;
     return `"${s.replace(/"/g, '""')}"`;
   };
-  return [headers.join(','), ...rows.map((r) => headers.map((h) => esc(r[h])).join(','))].join('\n');
+  return '\uFEFF' + [cols.join(','), ...rows.map((r) => cols.map((h) => esc(r[h])).join(','))].join('\n');
 }
 
 /* ------------------------------------------------------------------ */
@@ -649,16 +1242,22 @@ export class OperationsController {
   @NoTenant() @Patch('notifications/:id/read') markRead(@Headers('x-institute-id') iid: string | undefined, @CurrentUser() u: RequestUser, @Param('id') id: string) { return this.svc.markRead(iid ?? null, u, id); }
 
   @Roles(Role.OWNER, Role.ADMIN) @Get('reports/overview') overview(@Tenant() t: TenantContext) { return this.svc.overview(t); }
-  @Roles(Role.OWNER, Role.ADMIN) @Get('reports/export')
-  async exportCsv(@Tenant() t: TenantContext, @Query('type') type: string, @Res() res: any) {
-    const csv = await this.svc.exportCsv(t, type ?? 'students');
-    res.setHeader('Content-Type', 'text/csv');
+  // Full reports: receptionist = fees/enquiries/strength, teacher = own-batch
+  // academics; section scoping enforced in the service.
+  @Roles(Role.OWNER, Role.ADMIN, Role.RECEPTIONIST, Role.TEACHER) @Get('reports/full')
+  reports(@Tenant() t: TenantContext, @CurrentUser() u: RequestUser, @Query() q: any) {
+    return this.svc.reports(t, u, { from: q?.from, to: q?.to });
+  }
+  @Roles(Role.OWNER, Role.ADMIN, Role.RECEPTIONIST, Role.TEACHER, Role.STUDENT, Role.PARENT) @Get('reports/export')
+  async exportCsv(@Tenant() t: TenantContext, @CurrentUser() u: RequestUser, @Query('type') type: string, @Query() q: any, @Res() res: any) {
+    const csv = await this.svc.exportCsv(t, u, type ?? 'students', q ?? {});
+    res.setHeader('Content-Type', 'text/csv; charset=utf-8');
     res.setHeader('Content-Disposition', `attachment; filename="${(type ?? 'export').replace(/[^a-z]/g, '')}.csv"`);
     res.send(csv);
   }
 
   @Roles(Role.OWNER, Role.ADMIN) @Get('audit')
-  audit(@Tenant() t: TenantContext, @Query('limit') l?: string, @Query('offset') o?: string) { return this.svc.auditList(t, l, o); }
+  audit(@Tenant() t: TenantContext, @Query('limit') l?: string, @Query('offset') o?: string, @Query() q?: any) { return this.svc.auditList(t, l, o, q ?? {}); }
 
   // RBAC-26: students/parents cannot use the generic upload endpoint.
   // Student homework files go through POST /homework/:id/submit (multipart).

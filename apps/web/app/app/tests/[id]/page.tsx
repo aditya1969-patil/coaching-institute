@@ -19,22 +19,37 @@ import { api, ApiError, asList } from "@/lib/api";
 import { invalidateAndWait, useApiMutation, useList, useOne } from "@/lib/hooks";
 import { useQueryClient } from "@tanstack/react-query";
 import { useRole } from "@/lib/store";
-import { cn } from "@/lib/utils";
+import { cn, fmtDateTime } from "@/lib/utils";
 
 interface Question { id: string; text: string; options: string[]; marks?: number; correctIndex?: number }
 interface TestDetail {
   id: string; title: string; description?: string | null; durationMinutes?: number;
   totalMarks?: number; maxScore?: number; negativeMarking?: number; negativeMarksPerQuestion?: number; marksPerQuestion?: number; questions?: Question[];
   subject?: { name: string } | null; batch?: { name: string } | null;
-  status?: string; reviewAvailable?: boolean;
+  status?: string; reviewAvailable?: boolean; questionCount?: number;
+  scheduledAt?: string | null; endsAt?: string | null;
+  windowState?: "DRAFT" | "UPCOMING" | "LIVE" | "ENDED"; rankFinal?: boolean;
 }
-interface Attempt { id: string; attemptId?: string; startedAt?: string; questions?: Question[]; test?: TestDetail }
+interface Attempt {
+  id: string; attemptId?: string; startedAt?: string; deadlineAt?: string;
+  endsAt?: string | null; questions?: Question[]; test?: TestDetail;
+}
+interface MyResultRow {
+  attemptId: string; studentId: string; studentName: string; score?: number; maxScore?: number;
+  rank?: number; percentile?: number; totalAttempts?: number;
+  correctCount?: number; wrongCount?: number; skippedCount?: number;
+  negativeDeducted?: number | null; rankProvisional?: boolean;
+}
 interface ResultRow {
   id?: string; studentId?: string; score?: number; totalMarks?: number; maxScore?: number; rank?: number; percentile?: number;
+  correctCount?: number; wrongCount?: number; skippedCount?: number; isTopper?: boolean;
   student?: { name?: string; user?: { name: string; email: string } }; studentName?: string; submittedAt?: string;
 }
 interface ResultDetail {
-  score?: number; totalMarks?: number; maxScore?: number; rank?: number; percentile?: number; correctCount?: number; wrongCount?: number;
+  score?: number; totalMarks?: number; maxScore?: number; rank?: number; percentile?: number;
+  correctCount?: number; wrongCount?: number; skippedCount?: number;
+  totalAttempts?: number; rankProvisional?: boolean; rankFinal?: boolean;
+  earnedMarks?: number | null; negativeDeducted?: number | null; negativeMarksPerQuestion?: number;
   review?: { questionId: string; text: string; options: string[]; selectedIndex?: number | null; correctIndex?: number; isCorrect?: boolean | null }[];
   answers?: { questionId: string; selectedIndex?: number | null; correctIndex?: number; isCorrect?: boolean; question?: Question }[];
   questions?: (Question & { selectedIndex?: number | null })[];
@@ -74,6 +89,14 @@ function TakeTest({ test }: { test: TestDetail }) {
 
   const questions: Question[] = attempt?.questions ?? attempt?.test?.questions ?? test.questions ?? [];
   const duration = (test.durationMinutes ?? 60) * 60;
+  // Already submitted? Show the result instead of a Start button that 409s.
+  const mine = useOne<{ results: MyResultRow[] }>(["tests", test.id, "my-result"], `/tests/${test.id}/my-result`);
+  const myAttemptId = mine.data?.results?.[0]?.attemptId;
+  const existingResult = useOne<ResultDetail>(
+    ["tests", "attempt-result", myAttemptId ?? ""],
+    `/tests/attempts/${myAttemptId}/result`,
+    Boolean(myAttemptId) && !result,
+  );
 
   const start = useApiMutation(
     () => api<Attempt>(`/tests/${test.id}/start`, { method: "POST", body: {} }),
@@ -84,7 +107,12 @@ function TakeTest({ test }: { test: TestDetail }) {
         // /attempts/undefined/submit.
         setAttempt({ ...data, id: data.attemptId ?? data.id });
         const started = data.startedAt ? new Date(data.startedAt).getTime() : Date.now();
-        setSecondsLeft(Math.max(0, duration - Math.floor((Date.now() - started) / 1000)));
+        // Timer is capped by the window end (server deadlineAt), not just duration.
+        const byDuration = duration - Math.floor((Date.now() - started) / 1000);
+        const byWindow = data.deadlineAt
+          ? Math.floor((new Date(data.deadlineAt).getTime() - Date.now()) / 1000)
+          : byDuration;
+        setSecondsLeft(Math.max(0, Math.min(byDuration, byWindow)));
       },
     },
   );
@@ -120,6 +148,9 @@ function TakeTest({ test }: { test: TestDetail }) {
   }, [secondsLeft, result, submit]);
 
   if (result) return <ResultView test={test} result={result} questions={questions} answers={answers} />;
+  if (!attempt && existingResult.data) {
+    return <ResultView test={test} result={existingResult.data} questions={questions} answers={answers} />;
+  }
 
   if (!attempt) {
     return (
@@ -130,16 +161,33 @@ function TakeTest({ test }: { test: TestDetail }) {
             {test.subject?.name ? <Badge variant="secondary">{test.subject.name}</Badge> : null}
             <Badge variant="outline"><Clock className="mr-1 h-3 w-3" /> {test.durationMinutes ?? 60} minutes</Badge>
             {test.totalMarks ? <Badge variant="gold">{test.totalMarks} marks</Badge> : null}
-            {(test.negativeMarksPerQuestion ?? test.negativeMarking) ? <Badge variant="destructive">-{test.negativeMarksPerQuestion ?? test.negativeMarking} per wrong answer</Badge> : null}
-            {questions.length > 0 ? <Badge variant="outline">{questions.length} questions</Badge> : null}
+            {(test.negativeMarksPerQuestion ?? test.negativeMarking ?? 0) > 0
+              ? <Badge variant="destructive">-{test.negativeMarksPerQuestion ?? test.negativeMarking} per wrong answer</Badge>
+              : <Badge variant="secondary">No negative marking</Badge>}
+            {(test.questionCount ?? questions.length) > 0 ? <Badge variant="outline">{test.questionCount ?? questions.length} questions</Badge> : null}
+            {test.windowState === "UPCOMING" ? <Badge variant="secondary">Upcoming</Badge>
+            : test.windowState === "LIVE" ? <Badge variant="success">Live now</Badge>
+            : test.windowState === "ENDED" ? <Badge variant="outline">Window closed</Badge> : null}
           </div>
+          {test.scheduledAt || test.endsAt ? (
+            <p className="text-sm text-muted-foreground">
+              {test.scheduledAt ? `Starts ${fmtDateTime(test.scheduledAt)}` : ""}
+              {test.endsAt ? `${test.scheduledAt ? " · " : ""}Ends ${fmtDateTime(test.endsAt)}` : ""}
+            </p>
+          ) : null}
           <ul className="list-disc space-y-1 pl-5 text-sm text-muted-foreground">
             <li>The timer starts when you press Start and cannot be paused.</li>
             <li>Use the question palette to jump between questions and flag ones for review.</li>
-            <li>Unanswered questions score zero; wrong answers attract negative marking.</li>
-            <li>When time runs out, your answers are submitted automatically.</li>
+            <li>Unanswered questions score zero{(test.negativeMarksPerQuestion ?? 0) > 0 ? `; each wrong answer deducts ${test.negativeMarksPerQuestion} marks` : "; wrong answers deduct nothing"}.</li>
+            <li>When time runs out{test.endsAt ? " or the window closes" : ""}, your answers are submitted automatically.</li>
           </ul>
+          {test.windowState === "UPCOMING" ? (
+            <p className="text-sm font-medium">This test has not started yet. Come back when the window opens.</p>
+          ) : test.windowState === "ENDED" ? (
+            <p className="text-sm font-medium">The attempt window for this test is closed.</p>
+          ) : null}
           <Button size="lg" variant="gold" loading={start.isPending}
+            disabled={test.windowState === "UPCOMING" || test.windowState === "ENDED"}
             onClick={async () => {
               try { await start.mutateAsync(undefined as never); }
               catch (e) { toast.error(e instanceof ApiError ? e.message : "Could not start the test"); }
@@ -271,10 +319,19 @@ function ResultView({ test, result, questions, answers }: {
       <PageHeader title={`Result — ${test.title}`} description="Your score, rank and answer review." />
       <div className="mb-6 grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
         <StatCard label="Score" value={`${result.score ?? "—"}${result.maxScore ?? result.totalMarks ?? test.totalMarks ? ` / ${result.maxScore ?? result.totalMarks ?? test.totalMarks}` : ""}`} icon={<Trophy />} />
-        <StatCard label="Rank" value={result.rank ?? "—"} icon={<Trophy />} sub="Among submitted attempts" />
+        <StatCard label={result.rankProvisional ? "Rank (provisional)" : "Rank"} value={result.rank ?? "—"} icon={<Trophy />}
+          sub={result.totalAttempts ? `of ${result.totalAttempts} submitted${result.rankProvisional ? " · final after the test closes" : ""}` : "Among submitted attempts"} />
         <StatCard label="Percentile" value={result.percentile !== undefined ? `${Number(result.percentile).toFixed(1)}` : "—"} icon={<Trophy />} />
-        <StatCard label="Correct / Wrong" value={`${result.correctCount ?? "—"} / ${result.wrongCount ?? "—"}`} icon={<CheckCircle2 />} />
+        <StatCard label="Correct / Wrong / Skipped" value={`${result.correctCount ?? "—"} / ${result.wrongCount ?? "—"} / ${result.skippedCount ?? "—"}`} icon={<CheckCircle2 />} />
       </div>
+      {result.earnedMarks !== null && result.earnedMarks !== undefined ? (
+        <p className="mb-6 text-sm text-muted-foreground">
+          Marks earned: <span className="font-semibold text-foreground">{result.earnedMarks}</span>
+          {(result.negativeDeducted ?? 0) > 0
+            ? <> · Negative marking deducted: <span className="font-semibold text-destructive">-{result.negativeDeducted}</span> ({result.wrongCount} wrong × {result.negativeMarksPerQuestion})</>
+            : " · No negative marks deducted"}
+        </p>
+      ) : null}
       {review.length === 0 || result.reviewAvailable === false ? (
         <EmptyState title="Answer review not available yet" description="Your score is final. The answer review opens after your teacher closes the test, so early finishers cannot leak answers." />
       ) : (
@@ -321,9 +378,16 @@ function TeacherResults({ test }: { test: TestDetail }) {
   const canManage = role === "OWNER" || role === "ADMIN" || role === "TEACHER";
   const [offlineOpen, setOfflineOpen] = React.useState(false);
   const results = useList<ResultRow>(["results", test.id], `/tests/${test.id}/results`, canManage);
+  const mine = useOne<{ results: MyResultRow[] }>(
+    ["tests", test.id, "my-result"], `/tests/${test.id}/my-result`, role === "PARENT",
+  );
   const closeTest = useApiMutation(
     () => api(`/tests/${test.id}`, { method: "PATCH", body: { status: "CLOSED" } }),
     { invalidate: [["tests"]], success: "Test closed — answer review is now available to students" },
+  );
+  const removeQuestion = useApiMutation(
+    (questionId: string) => api(`/tests/${test.id}/questions/${questionId}`, { method: "DELETE" }),
+    { invalidate: [["tests"]], success: "Question removed from test" },
   );
   const rows = [...(results.data ?? [])].sort((a, b) => (a.rank ?? 999) - (b.rank ?? 999) || (b.score ?? 0) - (a.score ?? 0));
 
@@ -343,14 +407,37 @@ function TeacherResults({ test }: { test: TestDetail }) {
             <Button variant="outline" onClick={() => setOfflineOpen(true)}>Enter offline marks</Button>
           </div>
         ) : undefined} />
-      {!canManage ? (
+      {role === "PARENT" ? (
+        mine.isLoading ? <LoadingCards cards={2} />
+        : (mine.data?.results ?? []).length === 0 ? (
+          <EmptyState title="No result yet" description="Your child's score and rank appear here after they submit the test." />
+        ) : (
+          <div className="grid gap-4 md:grid-cols-2">
+            {(mine.data?.results ?? []).map((r) => (
+              <Card key={r.attemptId}><CardContent className="space-y-2 p-5">
+                <p className="font-semibold">{r.studentName}</p>
+                <p className="text-2xl font-bold">{r.score ?? "—"}{r.maxScore ? ` / ${r.maxScore}` : ""}</p>
+                <p className="text-sm text-muted-foreground">
+                  Rank {r.rank ?? "—"}{r.totalAttempts ? ` of ${r.totalAttempts}` : ""}
+                  {r.rankProvisional ? " (provisional — final after the test closes)" : ""}
+                  {r.percentile !== undefined ? ` · Percentile ${Number(r.percentile).toFixed(1)}` : ""}
+                </p>
+                <p className="text-sm text-muted-foreground">
+                  Correct {r.correctCount ?? "—"} · Wrong {r.wrongCount ?? "—"} · Skipped {r.skippedCount ?? "—"}
+                  {(r.negativeDeducted ?? 0) > 0 ? ` · Negative deducted -${r.negativeDeducted}` : ""}
+                </p>
+              </CardContent></Card>
+            ))}
+          </div>
+        )
+      ) : !canManage ? (
         <EmptyState title="Results are shared by the institute" description="Ask your teacher or check Notifications for the result announcement." />
       ) : results.isLoading ? <LoadingCards cards={2} />
       : results.isError ? <ErrorState message={(results.error as Error)?.message} onRetry={() => results.refetch()} />
       : rows.length === 0 ? <EmptyState title="No submissions yet" description="Ranks appear here as students submit the test." />
       : (
         <Card><CardContent className="p-0"><Table>
-          <TableHeader><TableRow><TableHead>Rank</TableHead><TableHead>Student</TableHead><TableHead>Score</TableHead><TableHead>Percentile</TableHead></TableRow></TableHeader>
+          <TableHeader><TableRow><TableHead>Rank{test.rankFinal === false ? " (provisional)" : ""}</TableHead><TableHead>Student</TableHead><TableHead>Score</TableHead><TableHead>Correct / Wrong / Skipped</TableHead><TableHead>Percentile</TableHead></TableRow></TableHeader>
           <TableBody>
             {rows.map((r, i) => (
               <TableRow key={r.id ?? r.studentId ?? i} className={i < 3 ? "bg-accent/40" : ""}>
@@ -361,6 +448,7 @@ function TeacherResults({ test }: { test: TestDetail }) {
                 </TableCell>
                 <TableCell className="font-semibold">{r.student?.user?.name ?? r.student?.name ?? r.studentName ?? "Student"}</TableCell>
                 <TableCell className="font-semibold">{r.score ?? "—"}{r.maxScore ?? r.totalMarks ?? test.totalMarks ? ` / ${r.maxScore ?? r.totalMarks ?? test.totalMarks}` : ""}</TableCell>
+                <TableCell>{r.correctCount ?? "—"} / {r.wrongCount ?? "—"} / {r.skippedCount ?? "—"}</TableCell>
                 <TableCell>{r.percentile !== undefined ? Number(r.percentile).toFixed(1) : "—"}</TableCell>
               </TableRow>
             ))}
@@ -372,8 +460,27 @@ function TeacherResults({ test }: { test: TestDetail }) {
           <CardHeader><CardTitle>Questions ({test.questions.length})</CardTitle></CardHeader>
           <CardContent>
             <ol className="list-decimal space-y-2 pl-5 text-sm">
-              {test.questions.map((q) => <li key={q.id}>{q.text}</li>)}
+              {test.questions.map((q) => (
+                <li key={q.id}>
+                  <span className="inline-flex items-center gap-2">
+                    {q.text}
+                    {q.marks ? <Badge variant="outline">{q.marks} marks</Badge> : null}
+                    {canManage && test.status !== "CLOSED" ? (
+                      <Button type="button" size="sm" variant="ghost" aria-label="Remove question from test"
+                        loading={removeQuestion.isPending}
+                        onClick={() => removeQuestion.mutate(q.id)}>
+                        <XCircle className="text-destructive" />
+                      </Button>
+                    ) : null}
+                  </span>
+                </li>
+              ))}
             </ol>
+            {canManage ? (
+              <p className="mt-3 text-xs text-muted-foreground">
+                Questions can be removed only before any student attempts the test.
+              </p>
+            ) : null}
           </CardContent>
         </Card>
       ) : null}

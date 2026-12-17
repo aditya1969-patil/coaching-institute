@@ -93,6 +93,11 @@ export function DashboardClient({
     enabled: isAdmin || isReception, retry: false,
     initialData: initialData.enquiries, initialDataUpdatedAt: fetchedAt,
   });
+  const dueFollowUps = useQuery({
+    queryKey: ["enquiries", "follow-ups-due", instituteId],
+    queryFn: () => api<Rec>("/enquiries/follow-ups/due"),
+    enabled: isAdmin || isReception, retry: false,
+  });
   const attendanceSummary = useQuery({
     queryKey: ["attendance", "summary", instituteId],
     queryFn: () => api<Rec>("/attendance/summary"),
@@ -274,6 +279,42 @@ export function DashboardClient({
                   </li>
                 ))}
               </ul>
+            </CardContent>
+          </Card>
+        ) : null}
+
+        {(isAdmin || isReception) ? (
+          <Card>
+            <CardHeader className="flex-row items-center justify-between">
+              <CardTitle>
+                Enquiry follow-ups
+                {num(dueFollowUps.data?.overdueCount) > 0 ? (
+                  <Badge variant="destructive" className="ml-2">{num(dueFollowUps.data?.overdueCount)} overdue</Badge>
+                ) : null}
+              </CardTitle>
+              <Button variant="ghost" size="sm" asChild><Link href="/app/enquiries">Open enquiries</Link></Button>
+            </CardHeader>
+            <CardContent>
+              {dueFollowUps.isLoading ? <p className="text-sm text-muted-foreground">Loading…</p>
+              : asList<Rec>(dueFollowUps.data?.enquiries ?? []).length === 0 ? (
+                <EmptyState title="No follow-ups due" description="Enquiry follow-ups due today or overdue will appear here." />
+              ) : (
+                <ul className="divide-y">
+                  {asList<Rec>(dueFollowUps.data?.enquiries ?? []).slice(0, 5).map((e, i) => (
+                    <li key={str(e.id) || i} className="flex items-center justify-between gap-3 py-3">
+                      <div>
+                        <p className="text-sm font-semibold">{str(e.name)}</p>
+                        <p className="text-xs text-muted-foreground">
+                          {str(e.phone)}{e.assignedToName ? ` · ${str(e.assignedToName)}` : " · unassigned"}
+                        </p>
+                      </div>
+                      <Badge variant={str(e.followUpAt).slice(0, 10) < new Date().toLocaleDateString("en-CA", { timeZone: INSTITUTE_TIME_ZONE }) ? "destructive" : "gold"}>
+                        {fmtDate(str(e.followUpAt))}
+                      </Badge>
+                    </li>
+                  ))}
+                </ul>
+              )}
             </CardContent>
           </Card>
         ) : null}

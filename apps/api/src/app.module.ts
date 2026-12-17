@@ -13,6 +13,7 @@ import { TimetableModule } from './timetable/timetable.module';
 import { EnquiriesModule } from './enquiries/enquiries.module';
 import { FeesModule } from './fees/fees.module';
 import { AttendanceModule } from './attendance/attendance.module';
+import { StaffModule } from './staff/staff.module';
 import { TestsModule } from './tests/tests.module';
 import { LearningModule } from './learning/learning.module';
 import { OperationsModule } from './operations/operations.module';
@@ -40,6 +41,7 @@ import { AllExceptionsFilter } from './common/http-exception.filter';
     EnquiriesModule,
     FeesModule,
     AttendanceModule,
+    StaffModule,
     TestsModule,
     LearningModule,
     OperationsModule,

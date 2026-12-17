@@ -1,9 +1,10 @@
 "use client";
 import * as React from "react";
 import { toast } from "sonner";
-import { GraduationCap, Plus, Search } from "lucide-react";
+import { GraduationCap, Pencil, Plus, Search, UserCheck, UserX } from "lucide-react";
 import {
-  EmptyState, ErrorState, Field, LoadingRows, PageHeader, SearchInput, SelectField, StatusBadge,
+  ConfirmDialog, EmptyState, ErrorState, ExportButton, Field, LoadingRows, PageHeader, Pager,
+  SearchInput, SelectField, SortSelect, StatusBadge,
 } from "@/components/common";
 import { Avatar, AvatarFallback } from "@/components/ui/avatar";
 import { Badge } from "@/components/ui/badge";
@@ -15,7 +16,7 @@ import { Sheet, SheetContent, SheetHeader, SheetTitle } from "@/components/ui/sh
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { CredentialsDialog, hasCredentials, type AdmissionResult } from "@/components/credentials-dialog";
 import { api } from "@/lib/api";
-import { useApiMutation, useList, useOne } from "@/lib/hooks";
+import { useApiMutation, useList, useOne, usePagedList } from "@/lib/hooks";
 import { useRole } from "@/lib/store";
 import { fmtDate, inr, initials, instituteCalendarDate } from "@/lib/utils";
 
@@ -25,7 +26,7 @@ interface Student {
   course?: { name: string } | null; courses?: { name: string }[]; parentLinkStatus?: string | null; batches?: { batch?: { name: string }; name?: string }[];
   parentName?: string | null; parentPhone?: string | null; createdAt?: string;
 }
-interface Course { id: string; name: string; fee?: number | null }
+interface Course { id: string; name: string; fee?: number | null; defaultInstallments?: number | null }
 interface Batch { id: string; name: string; courseId?: string }
 
 const sName = (s: Student) => s.user?.name ?? s.name ?? "Student";
@@ -36,16 +37,32 @@ export default function StudentsPage() {
   const canAdmit = role === "OWNER" || role === "ADMIN" || role === "RECEPTIONIST";
   const [search, setSearch] = React.useState("");
   const [batchId, setBatchId] = React.useState("ALL");
+  const [courseId, setCourseId] = React.useState("ALL");
+  const [status, setStatus] = React.useState("ACTIVE");
+  const [sort, setSort] = React.useState("createdAt:asc");
+  const [page, setPage] = React.useState(1);
+  // Reset to page 1 whenever filters change (render-time adjustment,
+  // the React-docs pattern — no effect, no cascading render).
+  const filterKey = [search, batchId, courseId, status, sort].join("|");
+  const [prevFilterKey, setPrevFilterKey] = React.useState(filterKey);
+  if (filterKey !== prevFilterKey) { setPrevFilterKey(filterKey); setPage(1); }
   const [admitOpen, setAdmitOpen] = React.useState(false);
   const [selected, setSelected] = React.useState<Student | null>(null);
 
   const batches = useList<Batch>(["batches"], "/batches");
   const courses = useList<Course>(["courses"], "/courses");
-  const students = useList<Student>(
-    ["students", search, batchId],
-    `/students?${new URLSearchParams({ ...(search ? { search } : {}), ...(batchId !== "ALL" ? { batchId } : {}) }).toString()}`,
+  const listParams = new URLSearchParams({
+    ...(search ? { search } : {}),
+    ...(batchId !== "ALL" ? { batchId } : {}),
+    ...(courseId !== "ALL" ? { courseId } : {}),
+    status, sort,
+  });
+  const students = usePagedList<Student>(
+    ["students", search, batchId, courseId, status, sort, page],
+    `/students?${listParams.toString()}&page=${page}&pageSize=20`,
   );
-  const rows = students.data ?? [];
+  const rows = students.data?.data ?? [];
+  const total = students.data?.total ?? 0;
 
   return (
     <div>
@@ -53,11 +70,28 @@ export default function StudentsPage() {
         action={canAdmit ? <Button onClick={() => setAdmitOpen(true)}><Plus /> Direct admission</Button> : undefined} />
       <div className="mb-4 flex flex-wrap items-center gap-3">
         <SearchInput value={search} onChange={setSearch} />
-        <div className="w-56">
+        <div className="w-48">
           <SelectField value={batchId} onChange={setBatchId} placeholder="All batches"
             options={[{ value: "ALL", label: "All batches" }, ...(batches.data ?? []).map((b) => ({ value: b.id, label: b.name }))]} />
         </div>
-        <Badge variant="secondary">{rows.length} students</Badge>
+        <div className="w-48">
+          <SelectField value={courseId} onChange={setCourseId} placeholder="All courses"
+            options={[{ value: "ALL", label: "All courses" }, ...(courses.data ?? []).map((c) => ({ value: c.id, label: c.name }))]} />
+        </div>
+        <div className="w-40">
+          <SelectField value={status} onChange={setStatus} placeholder="Status"
+            options={[{ value: "ACTIVE", label: "Active" }, { value: "INACTIVE", label: "Inactive" }]} />
+        </div>
+        <div className="w-44">
+          <SortSelect value={sort} onChange={setSort} options={[
+            { value: "createdAt:asc", label: "Oldest first" },
+            { value: "createdAt:desc", label: "Newest first" },
+            { value: "name:asc", label: "Name A–Z" },
+            { value: "name:desc", label: "Name Z–A" },
+          ]} />
+        </div>
+        <Badge variant="secondary">{total} students</Badge>
+        <ExportButton path={`/reports/export?type=students&${listParams.toString()}`} filename="students.csv" />
       </div>
 
       {students.isLoading ? <LoadingRows />
@@ -96,17 +130,36 @@ export default function StudentsPage() {
           </Table>
         </CardContent></Card>
       )}
+      <Pager page={page} pageSize={20} total={total} onPage={setPage} />
 
-      {selected ? <StudentDrawer student={selected} onClose={() => setSelected(null)} /> : null}
+      {selected ? <StudentDrawer student={selected} batches={batches.data ?? []} canEdit={canAdmit} onClose={() => setSelected(null)} /> : null}
       <AdmitDialog open={admitOpen} onOpenChange={setAdmitOpen} courses={courses.data ?? []} batches={batches.data ?? []} />
     </div>
   );
 }
 
-function StudentDrawer({ student, onClose }: { student: Student; onClose: () => void }) {
+function StudentDrawer({ student, batches, canEdit, onClose }: {
+  student: Student; batches: Batch[]; canEdit: boolean; onClose: () => void;
+}) {
   const detail = useOne<Record<string, unknown>>(["students", "detail", student.id], `/students/${student.id}`);
   const d = (detail.data ?? {}) as unknown as Student & { feeTotal?: number; feePaid?: number; attendance?: { total: number; present: number; percentage: number | null } };
   const shown = { ...student, ...d };
+  const [editing, setEditing] = React.useState(false);
+  const [form, setForm] = React.useState({ name: "", phone: "", toBatchId: "" });
+  const [confirmStatus, setConfirmStatus] = React.useState(false);
+  const isActive = (shown.status ?? "ACTIVE") === "ACTIVE";
+  const save = useApiMutation(
+    () => api(`/students/${student.id}`, { method: "PATCH", body: {
+      name: form.name || undefined, phone: form.phone || undefined,
+      toBatchId: form.toBatchId || undefined,
+    } }),
+    { invalidate: [["students"]], success: "Student updated", onSuccess: () => { setEditing(false); detail.refetch(); } },
+  );
+  const setStatus = useApiMutation(
+    () => api(`/students/${student.id}`, { method: "PATCH", body: { status: isActive ? "INACTIVE" : "ACTIVE" } }),
+    { invalidate: [["students"]], success: isActive ? "Student deactivated" : "Student reactivated",
+      onSuccess: () => { setConfirmStatus(false); onClose(); } },
+  );
   return (
     <Sheet open onOpenChange={(o) => !o && onClose()}>
       <SheetContent className="w-full overflow-y-auto sm:max-w-md">
@@ -131,7 +184,39 @@ function StudentDrawer({ student, onClose }: { student: Student; onClose: () => 
             <GraduationCap className="mr-1 inline h-4 w-4" />
             Fee instalments are managed from Fees; attendance and test results have their own pages.
           </p>
+          {canEdit && !editing ? (
+            <div className="flex flex-wrap gap-2">
+              <Button variant="outline" onClick={() => {
+                setForm({ name: sName(shown), phone: shown.user?.phone ?? shown.phone ?? "", toBatchId: "" });
+                setEditing(true);
+              }}><Pencil /> Edit / transfer</Button>
+              <Button variant="outline" onClick={() => setConfirmStatus(true)}>
+                {isActive ? <><UserX /> Deactivate</> : <><UserCheck /> Reactivate</>}
+              </Button>
+            </div>
+          ) : null}
+          {canEdit && editing ? (
+            <form method="post" className="space-y-3" onSubmit={(e) => { e.preventDefault(); save.mutate(undefined as never); }}>
+              <Field label="Name"><Input value={form.name} onChange={(e) => setForm({ ...form, name: e.target.value })} required /></Field>
+              <Field label="Phone"><Input value={form.phone} onChange={(e) => setForm({ ...form, phone: e.target.value })} inputMode="tel" /></Field>
+              <Field label="Transfer to batch (optional)" hint="Moves the student out of their current batch(es) into the selected one.">
+                <SelectField value={form.toBatchId} onChange={(v) => setForm({ ...form, toBatchId: v })} placeholder="No transfer"
+                  options={batches.map((b) => ({ value: b.id, label: b.name }))} />
+              </Field>
+              <div className="flex gap-2">
+                <Button type="submit" loading={save.isPending}>Save</Button>
+                <Button type="button" variant="outline" onClick={() => setEditing(false)}>Cancel</Button>
+              </div>
+            </form>
+          ) : null}
         </div>
+        <ConfirmDialog open={confirmStatus} onOpenChange={setConfirmStatus}
+          title={isActive ? `Deactivate ${sName(shown)}?` : `Reactivate ${sName(shown)}?`}
+          description={isActive
+            ? "The student will lose login access to this institute. Fees, attendance and results history stay on record, and you can reactivate any time."
+            : "The student will regain login access to this institute."}
+          confirmLabel={isActive ? "Deactivate" : "Reactivate"} loading={setStatus.isPending}
+          onConfirm={() => setStatus.mutate(undefined as never)} />
       </SheetContent>
     </Sheet>
   );
@@ -192,7 +277,7 @@ function AdmitDialog({ open, onOpenChange, courses, batches }: {
             <Field label="Parent phone"><Input value={form.parentPhone} onChange={(e) => setForm({ ...form, parentPhone: e.target.value })} inputMode="tel" /></Field>
             <Field label="Course">
               <SelectField value={form.courseId} placeholder="Select course"
-                onChange={(v) => { const c = courses.find((x) => x.id === v); setForm({ ...form, courseId: v, batchId: "", feeTotal: c?.fee ? String(c.fee) : form.feeTotal }); }}
+                onChange={(v) => { const c = courses.find((x) => x.id === v); setForm({ ...form, courseId: v, batchId: "", feeTotal: c?.fee ? String(c.fee) : form.feeTotal, installments: c?.defaultInstallments ? String(c.defaultInstallments) : form.installments }); }}
                 options={courses.map((c) => ({ value: c.id, label: c.fee ? `${c.name} · ${inr(c.fee)}` : c.name }))} />
             </Field>
             <Field label="Batch">
