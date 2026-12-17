@@ -118,6 +118,46 @@ export const FREE_PLAN_STUDENT_CAP = 50;
 export const PRO_PLAN_DEFAULT_PRICE_INR = 1999;
 
 /**
+ * ONE institute timezone for every calendar-day decision (PR6 item 7).
+ * The Institute model has no timezone field and every current institute is
+ * in India, so this is a constant rather than a migration; if institutes
+ * ever span timezones, promote this to an Institute column and thread it
+ * through these helpers. Calendar dates (fee due dates, attendance dates)
+ * are stored as UTC midnight of the institute calendar date, so day
+ * boundaries below return UTC-midnight Dates for that calendar date.
+ */
+export const INSTITUTE_TIME_ZONE = 'Asia/Kolkata';
+
+const instituteParts = new Intl.DateTimeFormat('en-CA', {
+  timeZone: INSTITUTE_TIME_ZONE,
+  year: 'numeric', month: '2-digit', day: '2-digit', weekday: 'short',
+});
+
+/** Institute calendar date (YYYY-MM-DD) containing instant `d`. */
+export function instituteCalendarDate(d: Date = new Date()): string {
+  const parts = Object.fromEntries(
+    instituteParts.formatToParts(d).map((p) => [p.type, p.value]),
+  );
+  return `${parts.year}-${parts.month}-${parts.day}`;
+}
+
+/** UTC midnight of the institute calendar date containing `d`. */
+export function instituteDayStart(d: Date = new Date()): Date {
+  const [y, m, day] = instituteCalendarDate(d).split('-').map(Number);
+  return new Date(Date.UTC(y, m - 1, day));
+}
+
+/** Day of week (0=Sunday) in the institute timezone. */
+export function instituteDayOfWeek(d: Date = new Date()): number {
+  return instituteDayStart(d).getUTCDay();
+}
+
+/** Attendance percentage, or null when there is no data (never fake 100%). */
+export function attendancePercentage(total: number, present: number): number | null {
+  return total > 0 ? Math.round((present / total) * 100) : null;
+}
+
+/**
  * Fee definitions — the ONE source of truth for installment status/balances.
  *
  * Money is whole rupees (Int in DB); `amount` is already net of any discount
@@ -125,8 +165,8 @@ export const PRO_PLAN_DEFAULT_PRICE_INR = 1999;
  * and must never be subtracted again).
  *
  * Due dates are calendar dates (admission sends YYYY-MM-DD, stored as UTC
- * midnight) and there is no institute-timezone system yet, so all fee day
- * boundaries use the UTC calendar day consistently on server and client:
+ * midnight); fee day boundaries use the institute calendar day
+ * (INSTITUTE_TIME_ZONE above) consistently on server and client:
  *  - OVERDUE:     balance > 0 and due date is strictly before today.
  *                 An installment due TODAY is due, not overdue.
  *  - DUE:         balance > 0 and due date is today or in the past.
@@ -145,11 +185,11 @@ export interface FeeInstallmentLike {
 }
 export const installmentBalance = (i: Pick<FeeInstallmentLike, 'amount' | 'paidAmount'>): number =>
   Math.max(0, i.amount - i.paidAmount);
-/** UTC midnight at the start of the calendar day containing `d`. */
+/** UTC midnight of the institute calendar date containing `d`. */
 export function feeDayStart(d: Date = new Date()): Date {
-  return new Date(Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate()));
+  return instituteDayStart(d);
 }
-/** Exclusive upper bound for "due today or earlier": start of tomorrow (UTC). */
+/** Exclusive upper bound for "due today or earlier": start of institute tomorrow. */
 export function feeDueCutoff(now: Date = new Date()): Date {
   return new Date(feeDayStart(now).getTime() + 24 * 3600 * 1000);
 }

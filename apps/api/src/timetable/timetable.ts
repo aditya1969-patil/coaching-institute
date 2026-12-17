@@ -5,10 +5,11 @@ import {
 import { ApiBearerAuth, ApiTags } from '@nestjs/swagger';
 import { Transform } from 'class-transformer';
 import { IsInt, IsOptional, IsString, Max, MaxLength, Min } from 'class-validator';
-import { Role } from '@coaching/shared';
+import { instituteDayOfWeek, Role } from '@coaching/shared';
 import { PrismaService } from '../prisma/prisma.service';
 import { CurrentUser, RequestUser, Roles, Tenant, TenantContext } from '../common/decorators';
 import { overlaps } from '../common/helpers';
+import { enrolledBatchIds, visibleStudentIds } from '../common/scope';
 import { RealtimeService } from '../core/realtime.gateway';
 import { AuditService } from '../core/notifications.service';
 
@@ -43,13 +44,14 @@ export class TimetableService {
     private audit: AuditService,
   ) {}
 
-  async list(t: TenantContext, batchId?: string, teacherId?: string, limit?: string, offset?: string, dayOfWeek?: number) {
+  async list(t: TenantContext, batchId?: string, teacherId?: string, limit?: string, offset?: string, dayOfWeek?: number, extraWhere?: any) {
     const rows = await this.prisma.timetableEntry.findMany({
       where: {
         instituteId: t.instituteId,
         ...(batchId ? { batchId } : {}),
         ...(teacherId ? { teacherId } : {}),
         ...(dayOfWeek !== undefined ? { dayOfWeek } : {}),
+        ...(extraWhere ?? {}),
       },
       include: {
         batch: { select: { id: true, name: true } },
@@ -63,12 +65,32 @@ export class TimetableService {
       ? await this.prisma.user.findMany({ where: { id: { in: teacherIds } }, select: { id: true, name: true } })
       : [];
     const byId = new Map(teachers.map((x) => [x.id, x.name]));
-    return rows.map((r) => ({ ...r, teacherName: r.teacherId ? byId.get(r.teacherId) ?? null : null }));
+    // Teacher as an object too (PR6 item 6): the timetable UI reads
+    // slot.teacher.name, which never existed, so teachers never showed.
+    return rows.map((r) => ({
+      ...r,
+      teacherName: r.teacherId ? byId.get(r.teacherId) ?? null : null,
+      teacher: r.teacherId && byId.has(r.teacherId) ? { id: r.teacherId, name: byId.get(r.teacherId) } : null,
+    }));
   }
 
-  today(t: TenantContext) {
-    // Filter in the DB instead of loading the whole timetable.
-    return this.list(t, undefined, undefined, undefined, undefined, new Date().getDay());
+  /**
+   * Today's classes in the INSTITUTE timezone (PR6 item 7 — server-local
+   * getDay() on a UTC host showed Thursday's classes on Wednesday in
+   * India), scoped to the caller: teacher = own classes, student/parent =
+   * enrolled batches, owner/admin/receptionist/super-admin = whole institute.
+   */
+  async today(t: TenantContext, user: RequestUser, now: Date = new Date()) {
+    const day = instituteDayOfWeek(now);
+    let extraWhere: any;
+    if (t.role === Role.TEACHER) {
+      extraWhere = { OR: [{ teacherId: user.id }, { batch: { teacherId: user.id } }] };
+    } else if (t.role === Role.STUDENT || t.role === Role.PARENT) {
+      const visible = (await visibleStudentIds(this.prisma, user, t)) ?? [];
+      const batchIds = await enrolledBatchIds(this.prisma, t.instituteId, visible);
+      extraWhere = { batchId: { in: batchIds } };
+    }
+    return this.list(t, undefined, undefined, undefined, undefined, day, extraWhere);
   }
 
   /** All FKs must belong to this institute; teacher must be active teaching staff (TEN-10/ATT-12). */
@@ -193,7 +215,7 @@ export class TimetableService {
 @Controller('timetable')
 export class TimetableController {
   constructor(private svc: TimetableService) {}
-  @Get('today') today(@Tenant() t: TenantContext) { return this.svc.today(t); }
+  @Get('today') today(@Tenant() t: TenantContext, @CurrentUser() u: RequestUser) { return this.svc.today(t, u); }
   @Get() list(@Tenant() t: TenantContext, @Query('batchId') b?: string, @Query('teacherId') te?: string, @Query('limit') l?: string, @Query('offset') o?: string) { return this.svc.list(t, b, te, l, o); }
   @Roles(Role.OWNER, Role.ADMIN) @Post() create(@Tenant() t: TenantContext, @CurrentUser() u: RequestUser, @Body() d: TimetableDto) { return this.svc.create(t, u, d); }
   @Roles(Role.OWNER, Role.ADMIN) @Patch(':id') update(@Tenant() t: TenantContext, @CurrentUser() u: RequestUser, @Param('id') id: string, @Body() d: TimetableDto) { return this.svc.update(t, u, id, d); }

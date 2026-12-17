@@ -14,33 +14,38 @@ import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@
 import { api, asList } from "@/lib/api";
 import { useApiMutation, useList, useOne } from "@/lib/hooks";
 import { useRole } from "@/lib/store";
-import { cn, initials } from "@/lib/utils";
+import { cn, fmtDate, initials, instituteCalendarDate } from "@/lib/utils";
 
 type Status = "PRESENT" | "ABSENT" | "LATE";
 interface Batch { id: string; name: string }
 interface Enrollment { id?: string; studentId: string; student?: { id: string; name?: string; user?: { name: string; email: string } } }
 interface RecordRow { studentId: string; status: Status; student?: { name?: string; user?: { name: string } } }
+interface SessionRow { id: string; records?: RecordRow[] }
 
 export default function AttendancePage() {
   const role = useRole();
   const canMark = role === "OWNER" || role === "ADMIN" || role === "TEACHER";
   const [batchId, setBatchId] = React.useState("");
-  const [date, setDate] = React.useState(new Date().toISOString().slice(0, 10));
+  const [date, setDate] = React.useState(instituteCalendarDate());
   const [overrides, setOverrides] = React.useState<{ key: string; values: Record<string, Status> }>({ key: "", values: {} });
 
   const batches = useList<Batch>(["batches"], "/batches", canMark || role === "RECEPTIONIST");
   const enrolled = useList<Enrollment>(["batches", batchId, "students"], `/batches/${batchId}/students`, Boolean(batchId));
-  const existing = useList<RecordRow>(["attendance", batchId, date], `/attendance?batchId=${batchId}&date=${date}`, Boolean(batchId));
+  const existing = useList<SessionRow>(["attendance", batchId, date], `/attendance?batchId=${batchId}&date=${date}`, Boolean(batchId));
   const summary = useOne<Record<string, unknown>>(["attendance", "summary"], "/attendance/summary", canMark);
 
   const marksKey = `${batchId}|${date}`;
+  // Only actually-marked students have a status. Previously everyone
+  // defaulted to PRESENT (and saved records never loaded because the API
+  // returns sessions with nested records), so unmarked looked marked.
   const marks = React.useMemo(() => {
     const next: Record<string, Status> = {};
-    (enrolled.data ?? []).forEach((e) => { next[e.studentId ?? e.student?.id ?? ""] = "PRESENT"; });
-    (existing.data ?? []).forEach((r) => { if (r.studentId) next[r.studentId] = r.status; });
+    (existing.data ?? []).forEach((session) => {
+      (session.records ?? []).forEach((r) => { if (r.studentId) next[r.studentId] = r.status; });
+    });
     if (overrides.key === marksKey) Object.assign(next, overrides.values);
     return next;
-  }, [enrolled.data, existing.data, overrides, marksKey]);
+  }, [existing.data, overrides, marksKey]);
   const setMarks = (values: Record<string, Status>) => setOverrides({ key: marksKey, values });
 
   const save = useApiMutation(
@@ -59,6 +64,8 @@ export default function AttendancePage() {
     absent: Object.values(marks).filter((s) => s === "ABSENT").length,
     late: Object.values(marks).filter((s) => s === "LATE").length,
   };
+  const unmarked = students.filter((e) => !marks[e.studentId ?? e.student?.id ?? ""]).length;
+  const isFuture = date > instituteCalendarDate();
   const batchSummary = asList<Record<string, unknown>>(summary.data?.batches ?? summary.data?.batchSummary ?? []);
   const low = asList<Record<string, unknown>>(summary.data?.lowAttendance ?? []);
 
@@ -80,7 +87,7 @@ export default function AttendancePage() {
           <SelectField value={batchId} onChange={setBatchId} placeholder="Select batch"
             options={(batches.data ?? []).map((b) => ({ value: b.id, label: b.name }))} />
         </Field>
-        <Field label="Date"><Input type="date" value={date} max={new Date().toISOString().slice(0, 10)} onChange={(e) => setDate(e.target.value)} /></Field>
+        <Field label="Date"><Input type="date" value={date} max={instituteCalendarDate()} onChange={(e) => setDate(e.target.value)} /></Field>
         <div className="flex items-end gap-2">
           <Button variant="outline" disabled={!batchId} onClick={() => {
             const next: Record<string, Status> = {};
@@ -88,9 +95,11 @@ export default function AttendancePage() {
             setMarks(next);
           }}>Mark all present</Button>
           {canMark ? (
-            <Button loading={save.isPending} disabled={!batchId || students.length === 0}
+            <Button loading={save.isPending} disabled={!batchId || students.length === 0 || unmarked > 0 || isFuture}
               onClick={() => {
                 if (!batchId) return toast.error("Select a batch first");
+                if (isFuture) return toast.error("Attendance cannot be marked for a future date");
+                if (unmarked > 0) return toast.error(`${unmarked} student(s) not marked yet`);
                 save.mutate(undefined as never);
               }}>
               <CalendarCheck /> Save attendance
@@ -99,6 +108,9 @@ export default function AttendancePage() {
         </div>
       </CardContent></Card>
 
+      {batchId && students.length > 0 && unmarked > 0 ? (
+        <p className="mb-4 text-sm text-muted-foreground">{unmarked} of {students.length} students not marked yet — mark everyone (or use Mark all present) to save.</p>
+      ) : null}
       {!batchId ? (
         <EmptyState title="Pick a batch to begin" description="Choose a batch and date above to mark or review attendance." />
       ) : enrolled.isLoading ? <LoadingRows />
@@ -112,13 +124,14 @@ export default function AttendancePage() {
             {students.map((e) => {
               const sid = e.studentId ?? e.student?.id ?? "";
               const name = e.student?.user?.name ?? e.student?.name ?? "Student";
-              const current = marks[sid] ?? "PRESENT";
+              const current = marks[sid];
               return (
                 <TableRow key={e.id ?? sid}>
                   <TableCell>
                     <div className="flex items-center gap-3">
                       <Avatar className="h-9 w-9"><AvatarFallback>{initials(name)}</AvatarFallback></Avatar>
                       <span className="font-semibold">{name}</span>
+                      {!current ? <Badge variant="secondary">Not marked</Badge> : null}
                     </div>
                   </TableCell>
                   <TableCell>
@@ -148,15 +161,16 @@ export default function AttendancePage() {
               {batchSummary.length === 0 ? <p className="text-sm text-muted-foreground">No summary yet.</p> : (
                 <ul className="space-y-3">
                   {batchSummary.map((b, i) => {
-                    const pct = Number(b.percent ?? b.attendancePercent ?? 0);
+                    const raw = b.percent ?? b.attendancePercent;
+                    const pct = raw === null || raw === undefined ? null : Number(raw);
                     return (
                       <li key={i}>
                         <div className="mb-1 flex justify-between text-sm">
                           <span className="font-medium">{String(b.batchName ?? (b.batch as Record<string, unknown>)?.name ?? b.name ?? "Batch")}</span>
-                          <span className="font-semibold">{pct.toFixed(0)}%</span>
+                          <span className="font-semibold">{pct === null ? "No data yet" : `${pct.toFixed(0)}%`}</span>
                         </div>
                         <div className="h-2 overflow-hidden rounded-full bg-secondary">
-                          <div className={cn("h-full rounded-full", pct < 75 ? "bg-destructive" : "bg-primary")} style={{ width: `${Math.min(100, pct)}%` }} />
+                          <div className={cn("h-full rounded-full", pct !== null && pct < 75 ? "bg-destructive" : "bg-primary")} style={{ width: `${pct === null ? 0 : Math.min(100, pct)}%` }} />
                         </div>
                       </li>
                     );
@@ -188,14 +202,26 @@ export default function AttendancePage() {
 
 function MyAttendance() {
   const summary = useOne<Record<string, unknown>>(["attendance", "summary", "mine"], "/attendance/summary");
-  const rows = asList<Record<string, unknown>>(summary.data?.records ?? summary.data?.lowAttendance ?? []);
+  const rows = asList<Record<string, unknown>>(summary.data?.records ?? []);
+  const children = asList<Record<string, unknown>>(summary.data?.children ?? []);
   const pct = summary.data?.attendancePercent ?? summary.data?.percent;
+  const multiChild = children.length > 1;
   return (
     <div>
       <PageHeader title="My attendance" description="Your attendance summary for this institute." />
-      <div className="mb-6 grid gap-4 sm:grid-cols-3">
-        <StatCard label="Attendance" value={pct !== undefined ? `${Number(pct).toFixed(0)}%` : "—"} icon={<CalendarCheck />} />
-      </div>
+      {multiChild ? (
+        <div className="mb-6 grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
+          {children.map((c, i) => (
+            <StatCard key={String(c.studentId ?? i)} label={String(c.name ?? "Child")}
+              value={c.percentage === null || c.percentage === undefined ? "No data yet" : `${Number(c.percentage).toFixed(0)}% (${String(c.present ?? 0)}/${String(c.total ?? 0)})`}
+              icon={<CalendarCheck />} />
+          ))}
+        </div>
+      ) : (
+        <div className="mb-6 grid gap-4 sm:grid-cols-3">
+          <StatCard label="Attendance" value={pct === null || pct === undefined ? "No data yet" : `${Number(pct).toFixed(0)}%`} icon={<CalendarCheck />} />
+        </div>
+      )}
       {summary.isLoading ? <LoadingRows />
       : summary.isError ? <ErrorState message={(summary.error as Error)?.message} onRetry={() => summary.refetch()} />
       : rows.length === 0 ? <EmptyState title="No attendance records yet" description="Attendance appears here once your teacher marks the batch." />
@@ -203,9 +229,13 @@ function MyAttendance() {
         <Card><CardContent className="p-5">
           <ul className="divide-y">
             {rows.map((r, i) => (
-              <li key={i} className="flex justify-between py-2.5 text-sm">
-                <span>{String(r.name ?? r.date ?? "Record")}</span>
-                <Badge variant="secondary">{String(r.status ?? `${Number(r.percent ?? 0).toFixed(0)}%`)}</Badge>
+              <li key={String(r.id ?? i)} className="flex items-center justify-between gap-3 py-2.5 text-sm">
+                <span>
+                  {r.date ? fmtDate(String(r.date)) : "Record"}
+                  {(r.batch as Record<string, unknown>)?.name ? <span className="text-muted-foreground"> · {String((r.batch as Record<string, unknown>).name)}</span> : null}
+                  {multiChild && r.name ? <span className="text-muted-foreground"> · {String(r.name)}</span> : null}
+                </span>
+                <Badge variant={r.status === "ABSENT" ? "destructive" : "secondary"}>{String(r.status ?? "")}</Badge>
               </li>
             ))}
           </ul>

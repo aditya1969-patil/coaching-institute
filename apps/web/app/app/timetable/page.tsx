@@ -12,12 +12,12 @@ import { Input } from "@/components/ui/input";
 import { api, ApiError } from "@/lib/api";
 import { useApiMutation, useList } from "@/lib/hooks";
 import { useRole } from "@/lib/store";
-import { cn, DAYS, DAYS_SHORT } from "@/lib/utils";
+import { cn, DAYS, DAYS_SHORT, instituteDayOfWeek } from "@/lib/utils";
 
 interface Slot {
   id: string; batchId: string; subjectId: string; teacherId?: string | null; room?: string | null;
   dayOfWeek: number; startTime: string; endTime: string;
-  batch?: { name: string }; subject?: { name: string }; teacher?: { name: string } | null;
+  batch?: { name: string }; subject?: { name: string } | null; teacher?: { name: string } | null; teacherName?: string | null;
 }
 interface Batch { id: string; name: string; courseId: string }
 interface Subject { id: string; name: string; courseId: string }
@@ -29,7 +29,7 @@ export default function TimetablePage() {
   const [batchFilter, setBatchFilter] = React.useState("ALL");
   const [createOpen, setCreateOpen] = React.useState(false);
   const [deleting, setDeleting] = React.useState<Slot | null>(null);
-  const todayIdx = new Date().getDay();
+  const todayIdx = instituteDayOfWeek();
 
   const slots = useList<Slot>(
     ["timetable", batchFilter],
@@ -72,10 +72,10 @@ export default function TimetablePage() {
               <div className="space-y-2.5">
                 {byDay[d].length === 0 ? <p className="text-xs text-muted-foreground">No classes</p> : byDay[d].map((s) => (
                   <div key={s.id} className="group rounded-lg border-l-4 border-primary bg-secondary/60 p-2.5">
-                    <p className="text-sm font-semibold leading-tight">{s.subject?.name ?? "Subject"}</p>
+                    <p className="text-sm font-semibold leading-tight">{s.subject?.name ?? s.batch?.name ?? "Class"}</p>
                     <p className="mt-0.5 text-xs text-muted-foreground">{s.batch?.name ?? ""}</p>
-                    <p className="text-xs text-muted-foreground">{s.startTime}–{s.endTime}{s.room ? ` · Room ${s.room}` : ""}</p>
-                    {s.teacher?.name ? <p className="text-xs text-muted-foreground">{s.teacher.name}</p> : null}
+                    <p className="text-xs text-muted-foreground">{s.startTime}–{s.endTime}{s.room ? ` · ${/^room\b/i.test(s.room) ? s.room : `Room ${s.room}`}` : ""}</p>
+                    {(s.teacher?.name ?? s.teacherName) ? <p className="text-xs text-muted-foreground">{s.teacher?.name ?? s.teacherName}</p> : null}
                     {canWrite ? (
                       <Button size="sm" variant="ghost" className="mt-1 h-7 px-2 text-destructive" onClick={() => setDeleting(s)}>
                         <Trash2 className="h-3.5 w-3.5" /> Remove

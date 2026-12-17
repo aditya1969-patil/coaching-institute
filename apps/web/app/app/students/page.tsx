@@ -17,12 +17,12 @@ import { CredentialsDialog, hasCredentials, type AdmissionResult } from "@/compo
 import { api } from "@/lib/api";
 import { useApiMutation, useList, useOne } from "@/lib/hooks";
 import { useRole } from "@/lib/store";
-import { fmtDate, inr, initials } from "@/lib/utils";
+import { fmtDate, inr, initials, instituteCalendarDate } from "@/lib/utils";
 
 interface Student {
   id: string; name?: string; email?: string; phone?: string | null; status?: string;
   user?: { id: string; name: string; email: string; phone?: string | null };
-  course?: { name: string } | null; batches?: { batch?: { name: string }; name?: string }[];
+  course?: { name: string } | null; courses?: { name: string }[]; parentLinkStatus?: string | null; batches?: { batch?: { name: string }; name?: string }[];
   parentName?: string | null; parentPhone?: string | null; createdAt?: string;
 }
 interface Course { id: string; name: string; fee?: number | null }
@@ -81,9 +81,9 @@ export default function StudentsPage() {
                       <div><p className="font-semibold">{sName(s)}</p><p className="text-xs text-muted-foreground">{sEmail(s)}</p></div>
                     </div>
                   </TableCell>
-                  <TableCell>{s.course?.name ?? "—"}</TableCell>
+                  <TableCell>{(s.courses?.map((c) => c.name).join(", ") || s.course?.name) ?? "—"}</TableCell>
                   <TableCell>{(s.batches ?? []).map((b) => b.batch?.name ?? b.name).filter(Boolean).join(", ") || "—"}</TableCell>
-                  <TableCell>{s.parentName ?? "—"}{s.parentPhone ? <p className="text-xs text-muted-foreground">{s.parentPhone}</p> : null}</TableCell>
+                  <TableCell>{s.parentName ?? "—"}{s.parentLinkStatus === "PENDING" ? <span className="text-xs text-muted-foreground"> (link pending)</span> : null}{s.parentPhone ? <p className="text-xs text-muted-foreground">{s.parentPhone}</p> : null}</TableCell>
                   <TableCell><StatusBadge status={s.status ?? "ACTIVE"} /></TableCell>
                   <TableCell className="text-right">
                     <Button size="sm" variant="outline" onClick={(e) => { e.stopPropagation(); setSelected(s); }}>
@@ -105,7 +105,7 @@ export default function StudentsPage() {
 
 function StudentDrawer({ student, onClose }: { student: Student; onClose: () => void }) {
   const detail = useOne<Record<string, unknown>>(["students", "detail", student.id], `/students/${student.id}`);
-  const d = (detail.data ?? {}) as unknown as Student & { feePlan?: { total?: number; paid?: number }; attendancePercent?: number };
+  const d = (detail.data ?? {}) as unknown as Student & { feeTotal?: number; feePaid?: number; attendance?: { total: number; present: number; percentage: number | null } };
   const shown = { ...student, ...d };
   return (
     <Sheet open onOpenChange={(o) => !o && onClose()}>
@@ -120,13 +120,13 @@ function StudentDrawer({ student, onClose }: { student: Student; onClose: () => 
           {detail.isLoading ? <p className="text-muted-foreground">Loading details…</p> : null}
           <Row label="Email" value={sEmail(shown) || "—"} />
           <Row label="Phone" value={shown.user?.phone ?? shown.phone ?? "—"} />
-          <Row label="Course" value={shown.course?.name ?? "—"} />
+          <Row label="Course" value={(shown.courses?.map((c) => c.name).join(", ") || shown.course?.name) ?? "—"} />
           <Row label="Batches" value={(shown.batches ?? []).map((b) => b.batch?.name ?? b.name).filter(Boolean).join(", ") || "—"} />
           <Row label="Parent" value={shown.parentName ?? "—"} />
           <Row label="Parent phone" value={shown.parentPhone ?? "—"} />
           <Row label="Admitted" value={shown.createdAt ? fmtDate(shown.createdAt) : "—"} />
-          {d.feePlan ? <Row label="Fees" value={`${inr(d.feePlan.paid)} paid of ${inr(d.feePlan.total)}`} /> : null}
-          {d.attendancePercent !== undefined ? <Row label="Attendance" value={`${Number(d.attendancePercent).toFixed(0)}%`} /> : null}
+          {d.feeTotal !== undefined ? <Row label="Fees" value={`${inr(d.feePaid)} paid of ${inr(d.feeTotal)}`} /> : null}
+          {d.attendance ? <Row label="Attendance" value={d.attendance.percentage === null ? "No attendance yet" : `${d.attendance.percentage}% (${d.attendance.present}/${d.attendance.total})`} /> : null}
           <p className="rounded-lg bg-secondary/60 p-3 text-xs text-muted-foreground">
             <GraduationCap className="mr-1 inline h-4 w-4" />
             Fee instalments are managed from Fees; attendance and test results have their own pages.
@@ -150,8 +150,9 @@ function AdmitDialog({ open, onOpenChange, courses, batches }: {
       const total = Number(form.feeTotal) || 0;
       const n = Math.max(1, Number(form.installments) || 1);
       const per = Math.floor(total / n);
+      const [y, m, day] = instituteCalendarDate().split("-").map(Number);
       const installments = Array.from({ length: n }, (_, i) => {
-        const due = new Date(); due.setMonth(due.getMonth() + i);
+        const due = new Date(Date.UTC(y, m - 1 + i, day));
         return { amount: i === n - 1 ? total - per * (n - 1) : per, dueDate: due.toISOString().slice(0, 10) };
       });
       return api<AdmissionResult>("/students", {
@@ -159,7 +160,7 @@ function AdmitDialog({ open, onOpenChange, courses, batches }: {
           name: form.name, email: form.email || undefined, phone: form.phone || undefined,
           parentName: form.parentName || undefined, parentEmail: form.parentEmail || undefined,
           parentPhone: form.parentPhone || undefined,
-          courseId: form.courseId, batchId: form.batchId || undefined, feeTotal: total, installments,
+          courseId: form.courseId, batchId: form.batchId, feeTotal: total, installments,
         },
       });
     },
@@ -176,7 +177,9 @@ function AdmitDialog({ open, onOpenChange, courses, batches }: {
           if (form.name.trim().length < 2) return toast.error("Enter the student's name");
           if (form.email && !form.email.includes("@")) return toast.error("Enter a valid email, or leave it blank to generate a login ID");
           if (form.parentEmail && !form.parentEmail.includes("@")) return toast.error("Enter a valid parent email");
+          if ((form.parentEmail || form.parentPhone) && form.parentName.trim().length < 2) return toast.error("Enter the parent name (needed to create the parent login)");
           if (!form.courseId) return toast.error("Select a course");
+          if (!form.batchId) return toast.error(courseBatches.length ? "Select a batch — admission enrols the student into it" : "This course has no batch yet — create a batch first, then admit");
           if (!(Number(form.feeTotal) > 0)) return toast.error("Enter the total fee");
           admit.mutate(undefined as never);
         }}>
@@ -185,14 +188,14 @@ function AdmitDialog({ open, onOpenChange, courses, batches }: {
             <Field label="Student email (login, optional)"><Input type="email" value={form.email} onChange={(e) => setForm({ ...form, email: e.target.value })} placeholder="Blank = generated login ID" /></Field>
             <Field label="Student phone"><Input value={form.phone} onChange={(e) => setForm({ ...form, phone: e.target.value })} inputMode="tel" /></Field>
             <Field label="Parent name"><Input value={form.parentName} onChange={(e) => setForm({ ...form, parentName: e.target.value })} /></Field>
-            <Field label="Parent email (login, optional)"><Input type="email" value={form.parentEmail} onChange={(e) => setForm({ ...form, parentEmail: e.target.value })} /></Field>
+            <Field label="Parent email (login, optional — blank = generated login ID)"><Input type="email" value={form.parentEmail} onChange={(e) => setForm({ ...form, parentEmail: e.target.value })} /></Field>
             <Field label="Parent phone"><Input value={form.parentPhone} onChange={(e) => setForm({ ...form, parentPhone: e.target.value })} inputMode="tel" /></Field>
             <Field label="Course">
               <SelectField value={form.courseId} placeholder="Select course"
                 onChange={(v) => { const c = courses.find((x) => x.id === v); setForm({ ...form, courseId: v, batchId: "", feeTotal: c?.fee ? String(c.fee) : form.feeTotal }); }}
                 options={courses.map((c) => ({ value: c.id, label: c.fee ? `${c.name} · ${inr(c.fee)}` : c.name }))} />
             </Field>
-            <Field label="Batch (optional)">
+            <Field label="Batch">
               <SelectField value={form.batchId} onChange={(v) => setForm({ ...form, batchId: v })} placeholder="Select batch"
                 options={courseBatches.map((b) => ({ value: b.id, label: b.name }))} />
             </Field>

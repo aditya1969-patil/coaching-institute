@@ -11,7 +11,7 @@ import {
 } from 'class-validator';
 import * as bcrypt from 'bcryptjs';
 import {
-  deriveInstallmentStatus, EnquiryStatus, FREE_PLAN_STUDENT_CAP, installmentBalance, Role,
+  attendancePercentage, deriveInstallmentStatus, EnquiryStatus, FREE_PLAN_STUDENT_CAP, installmentBalance, Role,
   summarizeInstallments,
 } from '@coaching/shared';
 import { PrismaService } from '../prisma/prisma.service';
@@ -238,7 +238,19 @@ export class EnquiriesService {
     if (!name || name.trim().length < 2) throw new BadRequestException('Student name is required');
     name = name.trim();
     assertPhone(phone); // also validates a phone inherited from the enquiry
-    const parentEmail = dto.parentEmail;
+    // PR6 item 2: admission must enrol into a batch — a batch-less admission
+    // created an unassigned student whose course/batch counts never summed.
+    if (!dto.batchId) {
+      throw new BadRequestException('Select a batch for this admission (create a batch for the course first if none exists)');
+    }
+    // Parent details are all-or-nothing: any parent field means staff want a
+    // parent account, so a name is required to create/link it. Previously a
+    // parent name/phone without an email was silently dropped (no account).
+    const wantsParent = Boolean(dto.parentName || dto.parentEmail || dto.parentPhone);
+    if (wantsParent && !dto.parentName) {
+      throw new BadRequestException('Parent name is required when parent email/phone is given');
+    }
+    let parentEmail = dto.parentEmail;
     if (parentEmail && email && parentEmail === email) {
       throw new BadRequestException('Parent email cannot be the same as the student email');
     }
@@ -270,6 +282,19 @@ export class EnquiriesService {
       ?? (netFee > 0
         ? [{ amount: netFee, dueDate: new Date(Date.now() + 30 * 864e5).toISOString() }]
         : []);
+    // No parent email but parent details given: generate a parent login id
+    // exactly like the student one, credentials handed over once. The link
+    // still starts PENDING — the parent accepts after first login.
+    const parentGeneratedLogin = wantsParent && !parentEmail;
+    if (parentGeneratedLogin) {
+      for (let i = 0; i < 5 && !parentEmail; i++) {
+        const candidate = `parent.${randomToken().slice(0, 8)}@${t.instituteId.slice(0, 6)}.local`;
+        if (candidate !== email && !(await this.prisma.user.findUnique({ where: { email: candidate }, select: { id: true } }))) {
+          parentEmail = candidate;
+        }
+      }
+      if (!parentEmail) throw new ConflictException('Could not generate a parent login id; please retry');
+    }
     const studentTempPassword = `Temp@${randomToken().slice(0, 12)}`;
     const parentTempPassword = `Temp@${randomToken().slice(0, 12)}`;
     const studentHash = await bcrypt.hash(studentTempPassword, 10);
@@ -464,7 +489,7 @@ export class EnquiriesService {
         `${result.instituteName} wants to link you as a parent of ${result.student.name}. Open the app to accept or decline.`,
         '/app/dashboard', 'PARENT_LINK',
       );
-      await this.mail.sendGeneric(
+      if (!result.parent.email.endsWith('.local')) await this.mail.sendGeneric(
         result.parent.email, `Parent link request from ${result.instituteName}`,
         `${result.instituteName} has requested to link your account as a parent of ${result.student.name}. ` +
           `You will only see the student's information after you log in and accept this request. ` +
@@ -487,7 +512,7 @@ export class EnquiriesService {
         ? { loginEmail: email, temporaryPassword: studentTempPassword, mustChangePassword: true, generatedLogin }
         : null,
       parentCredentials: result.parentCreated
-        ? { loginEmail: parentEmail, temporaryPassword: parentTempPassword, mustChangePassword: true }
+        ? { loginEmail: parentEmail, temporaryPassword: parentTempPassword, mustChangePassword: true, generatedLogin: parentGeneratedLogin }
         : null,
     };
   }
@@ -560,17 +585,47 @@ export class EnquiriesService {
       take, skip,
     });
     const ids = members.map((m) => m.userId);
-    const [enrollments, installments] = await Promise.all([
-      this.prisma.enrollment.findMany({ where: { instituteId: t.instituteId, studentId: { in: ids } }, include: { batch: { select: { id: true, name: true, courseId: true } } } }),
+    const [enrollments, installments, parentLinks] = await Promise.all([
+      this.prisma.enrollment.findMany({
+        where: { instituteId: t.instituteId, studentId: { in: ids } },
+        include: { batch: { select: { id: true, name: true, courseId: true, course: { select: { id: true, name: true } } } } },
+      }),
       this.prisma.feeInstallment.findMany({ where: { instituteId: t.instituteId, studentId: { in: ids } } }),
+      this.prisma.parentChild.findMany({ where: { instituteId: t.instituteId, childId: { in: ids } } }),
     ]);
+    const parentUsers = parentLinks.length
+      ? await this.prisma.user.findMany({
+          where: { id: { in: [...new Set(parentLinks.map((l) => l.parentId))] } },
+          select: { id: true, name: true, email: true, phone: true },
+        })
+      : [];
+    const parentById = new Map(parentUsers.map((u) => [u.id, u]));
     return members.map((m) => {
       const fees = installments.filter((f) => f.studentId === m.userId);
       const feeSummary = summarizeInstallments(fees);
+      const myEnrollments = enrollments.filter((e) => e.studentId === m.userId);
+      // Course comes via batch enrolment (PR6 item 1: the list UI read
+      // s.course/s.parentName which this endpoint never returned, so every
+      // student showed Course/Parent "—").
+      const courses = [...new Map(
+        myEnrollments.map((e) => e.batch.course).filter(Boolean).map((c: any) => [c.id, c]),
+      ).values()];
+      const parents = parentLinks
+        .filter((l) => l.childId === m.userId)
+        .map((l) => ({ ...parentById.get(l.parentId), linkStatus: l.status }))
+        .filter((x) => x.id);
+      // Prefer a consented (ACTIVE) parent for the flat display fields.
+      const primaryParent = parents.find((x) => x.linkStatus === 'ACTIVE') ?? parents[0] ?? null;
       return {
         id: m.userId, membershipId: m.id, name: m.user.name, email: m.user.email, phone: m.user.phone,
-        avatarUrl: m.user.avatarUrl, role: m.role, status: m.status, joinedAt: m.createdAt,
-        batches: enrollments.filter((e) => e.studentId === m.userId).map((e) => e.batch),
+        avatarUrl: m.user.avatarUrl, role: m.role, status: m.status,
+        joinedAt: m.createdAt, createdAt: m.createdAt, admittedAt: m.createdAt,
+        course: courses[0] ?? null, courses,
+        parentName: primaryParent?.name ?? null,
+        parentPhone: primaryParent?.phone ?? null,
+        parentLinkStatus: primaryParent?.linkStatus ?? null,
+        parents,
+        batches: myEnrollments.map((e) => e.batch),
         feeTotal: fees.reduce((s, f) => s + f.amount, 0),
         feePaid: fees.reduce((s, f) => s + f.paidAmount, 0),
         // feeDue kept as the total remaining balance (incl. future
@@ -590,7 +645,7 @@ export class EnquiriesService {
     });
     if (!member) throw new NotFoundException('Student not found');
     const [enrollments, installments, attendance, parents] = await Promise.all([
-      this.prisma.enrollment.findMany({ where: { instituteId: t.instituteId, studentId: id }, include: { batch: true } }),
+      this.prisma.enrollment.findMany({ where: { instituteId: t.instituteId, studentId: id }, include: { batch: { include: { course: { select: { id: true, name: true } } } } } }),
       this.prisma.feeInstallment.findMany({ where: { instituteId: t.instituteId, studentId: id }, orderBy: { dueDate: 'asc' } }),
       this.prisma.attendanceRecord.findMany({ where: { instituteId: t.instituteId, studentId: id } }),
       this.prisma.parentChild.findMany({ where: { instituteId: t.instituteId, childId: id } }),
@@ -599,9 +654,19 @@ export class EnquiriesService {
       ? await this.prisma.user.findMany({ where: { id: { in: parents.map((p) => p.parentId) } }, select: { id: true, name: true, email: true, phone: true } })
       : [];
     const linkStatus = new Map(parents.map((p) => [p.parentId, p.status]));
+    const courses = [...new Map(
+      enrollments.map((e) => e.batch.course).filter(Boolean).map((c: any) => [c.id, c]),
+    ).values()];
+    const parentRows = parentUsers.map((p) => ({ ...p, linkStatus: linkStatus.get(p.id) ?? null }));
+    const primaryParent = parentRows.find((x) => x.linkStatus === 'ACTIVE') ?? parentRows[0] ?? null;
     const base: any = {
       id: member.userId, membershipId: member.id, name: member.user.name, email: member.user.email,
-      phone: member.user.phone, avatarUrl: member.user.avatarUrl, status: member.status, joinedAt: member.createdAt,
+      phone: member.user.phone, avatarUrl: member.user.avatarUrl, status: member.status,
+      joinedAt: member.createdAt, createdAt: member.createdAt, admittedAt: member.createdAt,
+      course: courses[0] ?? null, courses,
+      parentName: primaryParent?.name ?? null,
+      parentPhone: primaryParent?.phone ?? null,
+      parentLinkStatus: primaryParent?.linkStatus ?? null,
       batches: enrollments.map((e) => e.batch),
       installments: installments.map((f) => ({
         ...f, balance: installmentBalance(f), status: deriveInstallmentStatus(f),
@@ -611,11 +676,12 @@ export class EnquiriesService {
       feeDue: summarizeInstallments(installments).totalRemaining,
       feeOutstanding: summarizeInstallments(installments).outstanding,
       feeTotalRemaining: summarizeInstallments(installments).totalRemaining,
-      parents: parentUsers.map((p) => ({ ...p, linkStatus: linkStatus.get(p.id) ?? null })),
+      parents: parentRows,
       attendance: {
         total: attendance.length,
         present: attendance.filter((a) => a.status !== 'ABSENT').length,
-        percentage: attendance.length ? Math.round((attendance.filter((a) => a.status !== 'ABSENT').length / attendance.length) * 100) : 100,
+        // No records = no data (null), never a fake 100% (PR6 item 5).
+        percentage: attendancePercentage(attendance.length, attendance.filter((a) => a.status !== 'ABSENT').length),
       },
     };
     // Receptionist: basic only, no marks detail.

@@ -16,7 +16,7 @@ import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { api, asList } from "@/lib/api";
 import { useActiveMembership, useAuth } from "@/lib/store";
-import { fmtDate, fmtDateTime, inr, titleCase } from "@/lib/utils";
+import { fmtDate, fmtDateTime, inr, INSTITUTE_TIME_ZONE, titleCase } from "@/lib/utils";
 
 type Rec = Record<string, unknown>;
 const num = (v: unknown) => (typeof v === "number" ? v : Number(v ?? 0) || 0);
@@ -133,7 +133,7 @@ export function DashboardClient({
     <div>
       <PageHeader
         title={`Namaste, ${(user?.name ?? fallbackUserName)?.split(" ")[0] ?? "there"}`}
-        description={`${membership?.institute?.name ?? fallbackInstituteName ?? "Your institute"} · ${role ? titleCase(role) : "Super Admin"} workspace · ${new Date().toLocaleDateString("en-IN", { weekday: "long", day: "numeric", month: "long" })}`}
+        description={`${membership?.institute?.name ?? fallbackInstituteName ?? "Your institute"} · ${role ? titleCase(role) : "Super Admin"} workspace · ${new Date().toLocaleDateString("en-IN", { weekday: "long", day: "numeric", month: "long", timeZone: INSTITUTE_TIME_ZONE })}`}
         action={
           isAdmin || isReception ? (
             <>
@@ -159,7 +159,7 @@ export function DashboardClient({
               <StatCard label="Total students" value={num(o.totalStudents ?? o.students) || "—"} icon={<GraduationCap />} sub="Current admissions" />
               <StatCard label="Collected" value={inr(num(o.totalCollected ?? o.collections))} icon={<IndianRupee />} sub="Fee collections" />
               <StatCard label="Outstanding dues" value={inr(o.totalDues !== undefined ? num(o.totalDues) : duesTotal)} icon={<Wallet />} sub={`${(dues.data ?? []).length} instalments due`} />
-              <StatCard label="Attendance" value={(o.attendancePercent ?? o.attendancePercentage) !== undefined ? `${num(o.attendancePercent ?? o.attendancePercentage).toFixed(0)}%` : "—"} icon={<CalendarCheck />} sub="Overall average" />
+              <StatCard label="Attendance" value={(o.attendancePercent ?? o.attendancePercentage) !== undefined && (o.attendancePercent ?? o.attendancePercentage) !== null ? `${num(o.attendancePercent ?? o.attendancePercentage).toFixed(0)}%` : "No data yet"} icon={<CalendarCheck />} sub="Overall average" />
             </>
           ) : null}
           {isReception ? (
@@ -216,7 +216,7 @@ export function DashboardClient({
                       <p className="text-sm font-semibold">{str((t.subject as Rec)?.name ?? t.subjectName) || "Class"}</p>
                       <p className="text-xs text-muted-foreground">
                         {str((t.batch as Rec)?.name ?? t.batchName)} · {str((t.teacher as Rec)?.name ?? t.teacherName)}
-                        {t.room ? ` · Room ${str(t.room)}` : ""}
+                        {t.room ? ` · ${/^room\b/i.test(str(t.room)) ? str(t.room) : `Room ${str(t.room)}`}` : ""}
                       </p>
                     </div>
                     <Badge variant="secondary">{str(t.startTime)}–{str(t.endTime)}</Badge>

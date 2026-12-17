@@ -5,7 +5,7 @@
  */
 import { describe, expect, it, vi } from 'vitest';
 import { ForbiddenException, NotFoundException, UnauthorizedException } from '@nestjs/common';
-import { deriveInstallmentStatus, feeDayStart, Role, summarizeInstallments } from '@coaching/shared';
+import { attendancePercentage, deriveInstallmentStatus, feeDayStart, instituteCalendarDate, instituteDayOfWeek, Role, summarizeInstallments } from '@coaching/shared';
 import { TenantGuard, RolesGuard } from '../src/common/guards';
 import { assertPlanCap } from '../src/common/scope';
 import { TimetableService } from '../src/timetable/timetable';
@@ -15,6 +15,9 @@ import { sniffUpload } from '../src/operations/operations';
 import { secretProblem } from '../src/common/env';
 import { AuthService } from '../src/auth/auth.service';
 import { EnquiriesService } from '../src/enquiries/enquiries';
+import { LearningService } from '../src/learning/learning';
+import { AttendanceService } from '../src/attendance/attendance';
+import { AcademicsService } from '../src/academics/academics';
 import { RealtimeGateway } from '../src/core/realtime.gateway';
 import { MembersService } from '../src/members/members';
 import { InstitutesService } from '../src/institutes/institutes';
@@ -751,5 +754,330 @@ describe('realtime socket guard (PR5 item 4)', () => {
     expect(rt.syncSocketRooms).toHaveBeenCalledWith(c, 'u1');
     expect(c.data.userId).toBe('u1');
     gw.handleDisconnect(c);
+  });
+});
+
+describe('students course/parent display (PR6 item 1)', () => {
+  it('resolves course via batch enrolment and parent via link (no more "—")', async () => {
+    const prisma: any = {
+      membership: { findMany: vi.fn().mockResolvedValue([{
+        id: 'm-s1', userId: 's1', role: 'STUDENT', status: 'ACTIVE', createdAt: new Date('2026-12-01'),
+        user: { id: 's1', name: 'Aarav', email: 'a@test.dev', phone: '9000000001', avatarUrl: null },
+      }]) },
+      enrollment: { findMany: vi.fn().mockResolvedValue([{
+        studentId: 's1',
+        batch: { id: 'b1', name: 'JEE Achievers A', courseId: 'c1', course: { id: 'c1', name: 'JEE Advanced' } },
+      }]) },
+      feeInstallment: { findMany: vi.fn().mockResolvedValue([]) },
+      parentChild: { findMany: vi.fn().mockResolvedValue([{ parentId: 'p1', childId: 's1', status: 'ACTIVE' }]) },
+      user: { findMany: vi.fn().mockResolvedValue([{ id: 'p1', name: 'Parent One', email: 'p@test.dev', phone: '9000000002' }]) },
+    };
+    const svc = new EnquiriesService(prisma, mail, realtime, audit, notifications);
+    const rows = await svc.students(tenant(Role.ADMIN), user);
+    expect(rows[0].course).toEqual({ id: 'c1', name: 'JEE Advanced' });
+    expect(rows[0].parentName).toBe('Parent One');
+    expect(rows[0].parentPhone).toBe('9000000002');
+    expect(rows[0].admittedAt).toEqual(new Date('2026-12-01'));
+  });
+});
+
+describe('admission batch + parent account (PR6 item 2)', () => {
+  function admissionSvc(existingParent: any = null) {
+    const created: any = { users: [], memberships: [], enrollments: [], links: [] };
+    const tx: any = {
+      $queryRaw: vi.fn().mockResolvedValue([]),
+      $executeRaw: vi.fn().mockResolvedValue(1),
+      institute: { findUnique: vi.fn().mockResolvedValue({ id: 'inst1', name: 'Inst', plan: 'PRO', planExpiresAt: null }) },
+      course: { findFirst: vi.fn().mockResolvedValue({ id: 'c1' }) },
+      batch: { findFirst: vi.fn().mockResolvedValue({ id: 'b1', courseId: 'c1', capacity: 60 }) },
+      user: {
+        findUnique: vi.fn().mockImplementation(({ where }: any) =>
+          Promise.resolve(existingParent && where.email === existingParent.email ? existingParent : null)),
+        create: vi.fn().mockImplementation(({ data }: any) => {
+          const u = { id: `u${created.users.length + 1}`, ...data };
+          created.users.push(u);
+          return Promise.resolve(u);
+        }),
+      },
+      membership: {
+        findUnique: vi.fn().mockResolvedValue(null),
+        count: vi.fn().mockResolvedValue(0),
+        create: vi.fn().mockImplementation(({ data }: any) => {
+          created.memberships.push(data);
+          return Promise.resolve({ id: `m${created.memberships.length}`, ...data });
+        }),
+        update: vi.fn().mockResolvedValue({}),
+      },
+      enrollment: {
+        findUnique: vi.fn().mockResolvedValue(null),
+        count: vi.fn().mockResolvedValue(0),
+        create: vi.fn().mockImplementation(({ data }: any) => {
+          created.enrollments.push(data);
+          return Promise.resolve({ id: 'e1', ...data });
+        }),
+      },
+      feeInstallment: { create: vi.fn().mockImplementation(({ data }: any) => Promise.resolve({ id: 'f1', ...data })) },
+      parentChild: {
+        upsert: vi.fn().mockImplementation(({ create }: any) => {
+          created.links.push(create);
+          return Promise.resolve({ id: 'l1', ...create });
+        }),
+      },
+    };
+    const prisma: any = {
+      $transaction: (fn: any) => fn(tx),
+      user: { findUnique: vi.fn().mockResolvedValue(null) },
+    };
+    return { svc: new EnquiriesService(prisma, mail, realtime, audit, notifications), created, tx };
+  }
+  const baseDto: any = {
+    name: 'New Student', email: 'new@test.dev', courseId: 'c1', batchId: 'b1',
+    feeTotal: 10000, installments: [{ amount: 10000, dueDate: '2027-01-01' }],
+  };
+
+  it('rejects admission without a batch (no unassigned students)', async () => {
+    const { svc } = admissionSvc();
+    await expect(svc.admit(tenant(Role.ADMIN), user, { ...baseDto, batchId: undefined }))
+      .rejects.toThrow(/Select a batch/);
+  });
+
+  it('parent name without email creates a parent login (generated) + PENDING link, credentials shown once', async () => {
+    const { svc, created } = admissionSvc();
+    const out: any = await svc.admit(tenant(Role.ADMIN), user, {
+      ...baseDto, parentName: 'Parent One', parentPhone: '9000000002',
+    });
+    expect(created.enrollments).toEqual([{ instituteId: 'inst1', batchId: 'b1', studentId: 'u1' }]);
+    expect(created.users).toHaveLength(2);
+    expect(created.users[1]).toMatchObject({ name: 'Parent One', phone: '9000000002', mustChangePassword: true });
+    expect(created.users[1].email).toMatch(/^parent\..+\.local$/);
+    expect(created.memberships).toContainEqual({ userId: 'u2', instituteId: 'inst1', role: 'PARENT' });
+    expect(created.links[0]).toMatchObject({ parentId: 'u2', childId: 'u1', status: 'PENDING' });
+    expect(out.parentCredentials.generatedLogin).toBe(true);
+    expect(out.parentCredentials.loginEmail).toBe(created.users[1].email);
+    expect(out.credentials.loginEmail).toBe('new@test.dev');
+  });
+
+  it('existing parent email links the existing account instead of duplicating, no new credentials', async () => {
+    const existing = { id: 'p-existing', name: 'Parent One', email: 'parent@test.dev' };
+    const { svc, created } = admissionSvc(existing);
+    const out: any = await svc.admit(tenant(Role.ADMIN), user, {
+      ...baseDto, parentName: 'Parent One', parentEmail: 'parent@test.dev',
+    });
+    expect(created.users).toHaveLength(1); // only the student
+    expect(created.links[0]).toMatchObject({ parentId: 'p-existing', childId: 'u1', status: 'PENDING' });
+    expect(out.parentCredentials).toBeNull();
+    expect(out.parent).toEqual({ id: 'p-existing', email: 'parent@test.dev' });
+  });
+
+  it('parent email/phone without a parent name is rejected, not silently dropped', async () => {
+    const { svc } = admissionSvc();
+    await expect(svc.admit(tenant(Role.ADMIN), user, { ...baseDto, parentPhone: '9000000002' }))
+      .rejects.toThrow(/Parent name is required/);
+  });
+});
+
+describe('certificate course/name resolution (PR6 item 3)', () => {
+  function certSvc() {
+    const prisma: any = {
+      membership: { findFirst: vi.fn().mockResolvedValue({ id: 'm1' }) },
+      enrollment: { findMany: vi.fn().mockResolvedValue([{
+        batch: { courseId: 'jee', course: { id: 'jee', name: 'JEE Advanced' } },
+      }]) },
+      course: { findFirst: vi.fn().mockImplementation(({ where }: any) =>
+        Promise.resolve({ id: where.id, name: where.id === 'jee' ? 'JEE Advanced' : 'Foundation (8-10)' })) },
+      certificate: {
+        create: vi.fn().mockImplementation(({ data }: any) => Promise.resolve({ id: 'cert1', ...data })),
+        findMany: vi.fn().mockResolvedValue([]),
+      },
+    };
+    return { svc: new LearningService(prisma, realtime, audit, notifications), prisma };
+  }
+
+  it('rejects a course the student is not enrolled in (JEE student, Foundation certificate)', async () => {
+    const { svc } = certSvc();
+    await expect(svc.createCertificate(tenant(Role.ADMIN), user, { studentId: 's1', courseId: 'foundation' }))
+      .rejects.toThrow(/not enrolled in Foundation/);
+  });
+
+  it('derives the enrolled course when none is selected', async () => {
+    const { svc, prisma } = certSvc();
+    const cert: any = await svc.createCertificate(tenant(Role.ADMIN), user, { studentId: 's1' });
+    expect(cert.courseId).toBe('jee');
+    expect(prisma.certificate.create).toHaveBeenCalled();
+  });
+
+  it('myCertificates includes the student (name was literally "Student")', async () => {
+    const { svc, prisma } = certSvc();
+    await svc.myCertificates(tenant(Role.STUDENT), { ...user, id: 's1' });
+    const arg = prisma.certificate.findMany.mock.calls[0][0];
+    expect(arg.include.student).toEqual({ select: { id: true, name: true } });
+  });
+});
+
+describe('homework due date + submitter name (PR6 item 4)', () => {
+  function hwSvc() {
+    const prisma: any = {
+      batch: { findFirst: vi.fn().mockResolvedValue({ id: 'b1' }) },
+      homework: {
+        create: vi.fn().mockImplementation(({ data }: any) => Promise.resolve({ id: 'h1', ...data })),
+        findMany: vi.fn().mockResolvedValue([{
+          id: 'h1', title: 'HW', batch: { id: 'b1', name: 'Batch' },
+          submissions: [{ id: 'sub1', studentId: 's1', marks: 8, student: { id: 's1', name: 'Aarav' } }],
+        }]),
+      },
+      enrollment: { findMany: vi.fn().mockResolvedValue([]) },
+    };
+    return { svc: new LearningService(prisma, realtime, audit, notifications), prisma };
+  }
+
+  it('due date is required', async () => {
+    const { svc } = hwSvc();
+    await expect(svc.createHomework(tenant(Role.TEACHER), user, { title: 'HW', batchId: 'b1' }))
+      .rejects.toThrow(/due date.*required/);
+  });
+
+  it('past due date is rejected; a future calendar date is stored as that date', async () => {
+    const { svc } = hwSvc();
+    await expect(svc.createHomework(tenant(Role.TEACHER), user, { title: 'HW', batchId: 'b1', dueAt: '2020-01-01' }))
+      .rejects.toThrow(/cannot be in the past/);
+    const future = new Date(Date.now() + 7 * 864e5).toISOString().slice(0, 10);
+    const hw: any = await svc.createHomework(tenant(Role.TEACHER), user, { title: 'HW', batchId: 'b1', dueAt: future });
+    expect(hw.dueAt.toISOString().slice(0, 10)).toBe(future);
+  });
+
+  it('submissions carry the real submitter name', async () => {
+    const { svc } = hwSvc();
+    const rows: any = await svc.homework(tenant(Role.TEACHER), user);
+    expect(rows[0].submissions[0].studentName).toBe('Aarav');
+    expect(rows[0].submissions[0].student.name).toBe('Aarav');
+  });
+});
+
+describe('attendance percentage + per-child summary (PR6 item 5)', () => {
+  it('empty attendance is null (no data), never 100%', () => {
+    expect(attendancePercentage(0, 0)).toBeNull();
+    expect(attendancePercentage(4, 3)).toBe(75);
+  });
+
+  it('staff summary: batch with no records reports null percentage', async () => {
+    const prisma: any = {
+      batch: { findMany: vi.fn().mockResolvedValue([{ id: 'b-empty', name: 'Empty Batch' }]) },
+      $queryRaw: vi.fn().mockResolvedValue([]),
+      attendanceRecord: { groupBy: vi.fn().mockResolvedValue([]) },
+    };
+    const svc = new AttendanceService(prisma, realtime, audit, notifications);
+    const out: any = await svc.summary(tenant(Role.ADMIN), user);
+    expect(out.overallPercentage).toBeNull();
+    expect(out.batches[0]).toMatchObject({ batchId: 'b-empty', total: 0, percentage: null });
+  });
+
+  it('parent summary splits both children with per-child percentages and dated records', async () => {
+    const prisma: any = {
+      parentChild: { findMany: vi.fn().mockResolvedValue([{ childId: 'c1' }, { childId: 'c2' }]) },
+      attendanceRecord: {
+        groupBy: vi.fn().mockResolvedValue([
+          { studentId: 'c1', status: 'PRESENT', _count: 3 },
+          { studentId: 'c1', status: 'ABSENT', _count: 1 },
+          { studentId: 'c2', status: 'PRESENT', _count: 2 },
+        ]),
+        findMany: vi.fn().mockResolvedValue([{
+          id: 'r1', studentId: 'c1', status: 'PRESENT',
+          session: { date: new Date('2026-12-16T00:00:00Z'), batch: { id: 'b1', name: 'JEE A' } },
+        }]),
+      },
+      user: { findMany: vi.fn().mockResolvedValue([{ id: 'c1', name: 'Child One' }, { id: 'c2', name: 'Child Two' }]) },
+    };
+    const svc = new AttendanceService(prisma, realtime, audit, notifications);
+    const out: any = await svc.summary(tenant(Role.PARENT), { ...user, id: 'p1' });
+    expect(out.children).toEqual([
+      { studentId: 'c1', name: 'Child One', total: 4, present: 3, absent: 1, percentage: 75 },
+      { studentId: 'c2', name: 'Child Two', total: 2, present: 2, absent: 0, percentage: 100 },
+    ]);
+    expect(out.records[0]).toMatchObject({ name: 'Child One', status: 'PRESENT' });
+    expect(out.records[0].date).toEqual(new Date('2026-12-16T00:00:00Z'));
+  });
+
+  it('future-date marking is rejected in institute time', async () => {
+    const prisma: any = {
+      batch: { findFirst: vi.fn().mockResolvedValue({ id: 'b1', name: 'Batch', teacherId: 't1' }) },
+    };
+    const svc = new AttendanceService(prisma, realtime, audit, notifications);
+    const tomorrow = new Date(Date.now() + 2 * 864e5).toISOString().slice(0, 10);
+    await expect(svc.mark(tenant(Role.ADMIN), user, {
+      batchId: 'b1', date: tomorrow, records: [{ studentId: 's1', status: 'PRESENT' as any }],
+    })).rejects.toThrow(/future date/);
+  });
+});
+
+describe('batch days generate timetable slots (PR6 item 6)', () => {
+  it('creating a Tue/Thu/Sat batch creates all three slots with teacher/room', async () => {
+    const createdSlots: any[] = [];
+    const tx: any = {
+      batch: { create: vi.fn().mockImplementation(({ data }: any) => Promise.resolve({ id: 'b-new', ...data })) },
+      timetableEntry: {
+        findMany: vi.fn().mockResolvedValue([]),
+        create: vi.fn().mockImplementation(({ data }: any) => {
+          createdSlots.push(data);
+          return Promise.resolve({ id: `slot${createdSlots.length}`, ...data });
+        }),
+      },
+    };
+    const prisma: any = {
+      course: { findFirst: vi.fn().mockResolvedValue({ id: 'c1' }) },
+      membership: { findFirst: vi.fn().mockResolvedValue({ id: 'm-t1' }) },
+      $transaction: (fn: any) => fn(tx),
+    };
+    const svc = new AcademicsService(prisma, realtime, audit);
+    const out: any = await svc.createBatch(tenant(Role.ADMIN), user, {
+      name: 'NEET Rankers B', courseId: 'c1', teacherId: 't1', room: 'Room 102',
+      days: [2, 4, 6], startTime: '08:00', endTime: '10:00',
+    });
+    expect(createdSlots.map((s) => s.dayOfWeek)).toEqual([2, 4, 6]);
+    expect(createdSlots[2]).toMatchObject({ batchId: 'b-new', teacherId: 't1', room: 'Room 102', startTime: '08:00' });
+    expect(out.timetableWarnings).toEqual([]);
+  });
+});
+
+describe("today's classes: institute timezone + role scoping (PR6 item 7)", () => {
+  it('day derivation uses Asia/Kolkata, not server UTC', () => {
+    // 2026-12-16 is a Wednesday. 20:00 UTC that day is already Thursday
+    // 01:30 in India; 20:00 UTC on Dec 15 is Wednesday in India.
+    expect(instituteCalendarDate(new Date('2026-12-16T20:00:00Z'))).toBe('2026-12-17');
+    expect(instituteDayOfWeek(new Date('2026-12-16T20:00:00Z'))).toBe(4);
+    expect(instituteDayOfWeek(new Date('2026-12-15T20:00:00Z'))).toBe(3);
+    expect(instituteDayOfWeek(new Date('2026-12-16T10:00:00Z'))).toBe(3);
+  });
+
+  function todaySvc() {
+    const prisma: any = {
+      timetableEntry: { findMany: vi.fn().mockResolvedValue([]) },
+      user: { findMany: vi.fn().mockResolvedValue([]) },
+      parentChild: { findMany: vi.fn().mockResolvedValue([{ childId: 'c1' }]) },
+      enrollment: { findMany: vi.fn().mockResolvedValue([{ batchId: 'b-mine' }]) },
+    };
+    return { svc: new TimetableService(prisma, realtime, audit), prisma };
+  }
+  const wednesdayIndia = new Date('2026-12-15T20:00:00Z'); // Wed 01:30 IST Dec 16
+
+  it('teacher sees only own classes on the institute day', async () => {
+    const { svc, prisma } = todaySvc();
+    await svc.today(tenant(Role.TEACHER), { ...user, id: 't1' }, wednesdayIndia);
+    const where = prisma.timetableEntry.findMany.mock.calls[0][0].where;
+    expect(where.dayOfWeek).toBe(3);
+    expect(where.OR).toEqual([{ teacherId: 't1' }, { batch: { teacherId: 't1' } }]);
+  });
+
+  it('student sees only enrolled-batch classes; admin sees the whole institute', async () => {
+    const { svc, prisma } = todaySvc();
+    await svc.today(tenant(Role.STUDENT), { ...user, id: 's1' }, wednesdayIndia);
+    let where = prisma.timetableEntry.findMany.mock.calls[0][0].where;
+    expect(where.dayOfWeek).toBe(3);
+    expect(where.batchId).toEqual({ in: ['b-mine'] });
+
+    await svc.today(tenant(Role.ADMIN), user, wednesdayIndia);
+    where = prisma.timetableEntry.findMany.mock.calls[1][0].where;
+    expect(where.dayOfWeek).toBe(3);
+    expect(where.OR).toBeUndefined();
+    expect(where.batchId).toBeUndefined();
   });
 });

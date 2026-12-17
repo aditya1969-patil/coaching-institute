@@ -7,7 +7,7 @@ import { Transform, Type } from 'class-transformer';
 import {
   ArrayMaxSize, ArrayMinSize, IsArray, IsDateString, IsEnum, IsString, MaxLength, ValidateNested,
 } from 'class-validator';
-import { AttendanceStatus, Role } from '@coaching/shared';
+import { attendancePercentage, AttendanceStatus, instituteDayStart, Role } from '@coaching/shared';
 import { PrismaService } from '../prisma/prisma.service';
 import { CurrentUser, RequestUser, Roles, Tenant, TenantContext } from '../common/decorators';
 import { assertStudentVisible, visibleStudentIds } from '../common/scope';
@@ -29,10 +29,16 @@ export class MarkAttendanceDto {
   records!: AttendanceRecordInput[];
 }
 
+// Attendance dates are institute calendar dates stored as UTC midnight.
+// A YYYY-MM-DD string is taken literally (no timezone shift); a timestamp
+// is reduced to its institute calendar date.
 const dayStart = (d: string | Date) => {
-  const date = new Date(d);
-  date.setUTCHours(0, 0, 0, 0);
-  return date;
+  if (typeof d === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(d)) {
+    const [y, m, day] = d.split('-').map(Number);
+    const date = new Date(Date.UTC(y, m - 1, day));
+    return date.toISOString().slice(0, 10) === d ? date : new Date(NaN);
+  }
+  return instituteDayStart(new Date(d));
 };
 const BACKDATE_LIMIT_DAYS = 30; // ATT-03: no rewriting ancient attendance
 
@@ -62,11 +68,10 @@ export class AttendanceService {
     }
     const date = dayStart(dto.date);
     if (Number.isNaN(date.getTime())) throw new BadRequestException('Invalid date');
-    const today = dayStart(new Date());
-    // Future: allow at most tomorrow's UTC date (timezone edge for +offset
-    // users marking "today" while UTC is still yesterday); anything beyond
-    // is rejected. Backdate: at most 30 days (ATT-03).
-    if (date.getTime() > today.getTime() + 24 * 3600 * 1000) {
+    const today = instituteDayStart();
+    // Future institute dates are rejected outright (PR6 item 5): marking
+    // tomorrow "present" today is never correct. Backdate: 30 days (ATT-03).
+    if (date.getTime() > today.getTime()) {
       throw new BadRequestException('Attendance cannot be marked for a future date');
     }
     if (date.getTime() < today.getTime() - BACKDATE_LIMIT_DAYS * 24 * 3600 * 1000) {
@@ -159,7 +164,7 @@ export class AttendanceService {
       this.prisma.attendanceRecord.findMany({
         where: { instituteId: t.instituteId, studentId },
         include: { session: { include: { batch: { select: { id: true, name: true } } } } },
-        orderBy: { createdAt: 'desc' },
+        orderBy: { session: { date: 'desc' } },
         ...page(limit, offset, 200),
       }),
     ]);
@@ -168,7 +173,7 @@ export class AttendanceService {
     const present = total - absent;
     return {
       studentId, total, present, absent,
-      percentage: total ? Math.round((present / total) * 100) : 100,
+      percentage: attendancePercentage(total, present),
       records: records.map((r) => ({ id: r.id, status: r.status, date: r.session.date, batch: r.session.batch })),
     };
   }
@@ -179,14 +184,14 @@ export class AttendanceService {
     if (visible !== null) {
       const [grouped, records, users] = await Promise.all([
         this.prisma.attendanceRecord.groupBy({
-          by: ['status'],
+          by: ['studentId', 'status'],
           where: { instituteId: t.instituteId, studentId: { in: visible } },
           _count: true,
         }),
         this.prisma.attendanceRecord.findMany({
           where: { instituteId: t.instituteId, studentId: { in: visible } },
           include: { session: { include: { batch: { select: { id: true, name: true } } } } },
-          orderBy: { createdAt: 'desc' },
+          orderBy: { session: { date: 'desc' } },
           ...page(limit, offset, 200),
         }),
         visible.length
@@ -195,15 +200,28 @@ export class AttendanceService {
       ]);
       const nameById = new Map(users.map((u) => [u.id, u.name]));
       const total = grouped.reduce((s, g) => s + g._count, 0);
-      const absent = grouped.find((g) => g.status === 'ABSENT')?._count ?? 0;
+      const absent = grouped.filter((g) => g.status === 'ABSENT').reduce((s, g) => s + g._count, 0);
       const present = total - absent;
-      const percent = total ? Math.round((present / total) * 100) : 100;
+      const percent = attendancePercentage(total, present);
+      // Per-child breakdown (PR6 item 5): a parent with two children got
+      // one merged percentage and merged history with no way to tell whose.
+      const children = visible.map((studentId) => {
+        const mine = grouped.filter((g) => g.studentId === studentId);
+        const cTotal = mine.reduce((s, g) => s + g._count, 0);
+        const cAbsent = mine.filter((g) => g.status === 'ABSENT').reduce((s, g) => s + g._count, 0);
+        return {
+          studentId, name: nameById.get(studentId) ?? null,
+          total: cTotal, present: cTotal - cAbsent, absent: cAbsent,
+          percentage: attendancePercentage(cTotal, cTotal - cAbsent),
+        };
+      });
       return {
         overallPercentage: percent,
         attendancePercent: percent,
         percent,
         total,
         present,
+        children,
         records: records.map((r) => ({
           id: r.id, studentId: r.studentId, name: nameById.get(r.studentId) ?? null,
           status: r.status, date: r.session.date, batch: r.session.batch,
@@ -244,7 +262,7 @@ export class AttendanceService {
       const agg = batchAgg.get(b.id) ?? { total: 0, present: 0 };
       return {
         batchId: b.id, batchName: b.name, total: agg.total, present: agg.present,
-        percentage: agg.total ? Math.round((agg.present / agg.total) * 100) : 100,
+        percentage: attendancePercentage(agg.total, agg.present),
       };
     });
     const byStudent = new Map<string, { total: number; present: number }>();
@@ -262,7 +280,7 @@ export class AttendanceService {
       ? await this.prisma.user.findMany({ where: { id: { in: lowIds.map((x) => x.studentId) } }, select: { id: true, name: true } })
       : [];
     const nameById = new Map(users.map((u) => [u.id, u.name]));
-    const overall = totalAll ? Math.round((presentAll / totalAll) * 100) : 100;
+    const overall = attendancePercentage(totalAll, presentAll);
     return {
       overallPercentage: overall,
       attendancePercent: overall,

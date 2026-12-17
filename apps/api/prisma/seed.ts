@@ -80,7 +80,7 @@ async function main() {
   const chemistry = await prisma.subject.create({ data: { instituteId: iid, courseId: jee.id, name: 'Chemistry' } });
   const maths = await prisma.subject.create({ data: { instituteId: iid, courseId: jee.id, name: 'Mathematics' } });
   const biology = await prisma.subject.create({ data: { instituteId: iid, courseId: neet.id, name: 'Biology' } });
-  await prisma.subject.create({ data: { instituteId: iid, courseId: foundation.id, name: 'Science' } });
+  const science = await prisma.subject.create({ data: { instituteId: iid, courseId: foundation.id, name: 'Science' } });
 
   const kinematics = await prisma.chapter.create({ data: { instituteId: iid, subjectId: physics.id, title: 'Kinematics', order: 1 } });
   const newtons = await prisma.chapter.create({ data: { instituteId: iid, subjectId: physics.id, title: "Newton's Laws", order: 2 } });
@@ -109,20 +109,22 @@ async function main() {
     { batchId: batchA.id, subjectId: chemistry.id, teacherId: teacher2.id, room: 'Room 101', dayOfWeek: 3, startTime: '07:00', endTime: '08:00' },
     { batchId: batchA.id, subjectId: physics.id, teacherId: teacher.id, room: 'Room 101', dayOfWeek: 5, startTime: '07:00', endTime: '08:00' },
     { batchId: batchB.id, subjectId: biology.id, teacherId: teacher2.id, room: 'Room 102', dayOfWeek: 2, startTime: '08:00', endTime: '09:30' },
-    { batchId: batchB.id, subjectId: chemistry.id, teacherId: teacher2.id, room: 'Room 102', dayOfWeek: 4, startTime: '08:00', endTime: '09:00' },
-    { batchId: batchC.id, subjectId: maths.id, teacherId: teacher.id, room: 'Room 103', dayOfWeek: 1, startTime: '16:00', endTime: '17:00' },
-    { batchId: batchC.id, subjectId: physics.id, teacherId: teacher.id, room: 'Room 103', dayOfWeek: 2, startTime: '16:00', endTime: '17:00' },
+    { batchId: batchB.id, subjectId: biology.id, teacherId: teacher2.id, room: 'Room 102', dayOfWeek: 4, startTime: '08:00', endTime: '09:30' },
+    // NEET batch days are Tue/Thu/Sat — Saturday slot was missing (PR6 item 6).
+    { batchId: batchB.id, subjectId: biology.id, teacherId: teacher2.id, room: 'Room 102', dayOfWeek: 6, startTime: '08:00', endTime: '09:30' },
+    // Foundation batch days are Mon-Fri — Wed/Thu/Fri slots were missing,
+    // and its subjects must be Foundation subjects, not JEE ones.
+    { batchId: batchC.id, subjectId: science.id, teacherId: teacher.id, room: 'Room 103', dayOfWeek: 1, startTime: '16:00', endTime: '17:00' },
+    { batchId: batchC.id, subjectId: science.id, teacherId: teacher.id, room: 'Room 103', dayOfWeek: 2, startTime: '16:00', endTime: '17:00' },
+    { batchId: batchC.id, subjectId: science.id, teacherId: teacher.id, room: 'Room 103', dayOfWeek: 3, startTime: '16:00', endTime: '17:00' },
+    { batchId: batchC.id, subjectId: science.id, teacherId: teacher.id, room: 'Room 103', dayOfWeek: 4, startTime: '16:00', endTime: '17:00' },
+    { batchId: batchC.id, subjectId: science.id, teacherId: teacher.id, room: 'Room 103', dayOfWeek: 5, startTime: '16:00', endTime: '17:00' },
   ];
   for (const entry of timetableData) {
     await prisma.timetableEntry.create({ data: { instituteId: iid, ...entry } });
   }
-  // Also add entries for today so the demo dashboard is never empty.
-  const today = new Date().getDay();
-  if (!timetableData.some((e) => e.dayOfWeek === today && e.batchId === batchA.id)) {
-    await prisma.timetableEntry.create({
-      data: { instituteId: iid, batchId: batchA.id, subjectId: physics.id, teacherId: teacher.id, room: 'Room 101', dayOfWeek: today, startTime: '07:00', endTime: '08:00' },
-    }).catch(() => undefined);
-  }
+  // No off-pattern "today" entry: it made the timetable disagree with the
+  // batch's own days depending on which day the seed ran (PR6 items 6/7).
 
   await prisma.enquiry.createMany({
     data: [
@@ -254,8 +256,10 @@ async function main() {
   });
   await prisma.certificate.create({
     data: {
-      instituteId: iid, studentId: demoStudent.id, courseId: foundation.id,
-      certificateNo: 'CERT-DEMO-0001', title: 'Certificate of Completion — Foundation', issuedById: admin.id,
+      // Demo student is in JEE Achievers A — certificate must say JEE
+      // (it wrongly said Foundation, PR6 item 3).
+      instituteId: iid, studentId: demoStudent.id, courseId: jee.id,
+      certificateNo: 'CERT-DEMO-0001', title: 'Certificate of Completion — JEE Advanced', issuedById: admin.id,
     },
   });
   await prisma.notification.create({

@@ -19,7 +19,7 @@ import { Textarea } from "@/components/ui/textarea";
 import { CredentialsDialog, hasCredentials, type AdmissionResult } from "@/components/credentials-dialog";
 import { api } from "@/lib/api";
 import { deleteWithUndo, useApiMutation, useList } from "@/lib/hooks";
-import { fmtDate, inr, titleCase } from "@/lib/utils";
+import { fmtDate, inr, instituteCalendarDate, titleCase } from "@/lib/utils";
 
 interface Enquiry { id: string; name: string; phone: string; email?: string | null; status: string; source?: string | null; notes?: string | null; message?: string | null; followUpAt?: string | null; courseId?: string | null; course?: { name: string } | null; createdAt: string }
 interface Course { id: string; name: string; fee?: number | null }
@@ -241,7 +241,7 @@ function ConvertDialog({ enquiry, courses, batches, onClose }: {
   const [feeTotal, setFeeTotal] = React.useState("");
   const [count, setCount] = React.useState("3");
   const [discount, setDiscount] = React.useState("0");
-  const [firstDue, setFirstDue] = React.useState(new Date().toISOString().slice(0, 10));
+  const [firstDue, setFirstDue] = React.useState(instituteCalendarDate());
   const [parentName, setParentName] = React.useState("");
   const [parentEmail, setParentEmail] = React.useState("");
   const [parentPhone, setParentPhone] = React.useState("");
@@ -251,15 +251,16 @@ function ConvertDialog({ enquiry, courses, batches, onClose }: {
   const total = Number(feeTotal) || 0;
   const n = Math.max(1, Math.min(24, Number(count) || 1));
   const per = total > 0 ? Math.floor(total / n) : 0;
+  const [fy, fm, fd] = firstDue.split("-").map(Number);
   const installments = Array.from({ length: n }, (_, i) => {
-    const due = new Date(firstDue); due.setMonth(due.getMonth() + i);
+    const due = new Date(Date.UTC(fy, fm - 1 + i, fd));
     return { amount: i === n - 1 ? total - per * (n - 1) : per, dueDate: due.toISOString().slice(0, 10) };
   });
 
   const convert = useApiMutation(
     () => api<AdmissionResult>(`/enquiries/${enquiry.id}/convert`, {
       body: {
-        courseId, batchId: batchId || undefined, feeTotal: total, installments,
+        courseId, batchId, feeTotal: total, installments,
         discount: Number(discount) || 0,
         parentName: parentName || undefined, parentEmail: parentEmail || undefined,
         parentPhone: parentPhone || undefined,
@@ -279,6 +280,8 @@ function ConvertDialog({ enquiry, courses, batches, onClose }: {
         <form method="post" className="space-y-4" onSubmit={(e) => {
           e.preventDefault();
           if (!courseId) return toast.error("Select a course");
+          if (!batchId) return toast.error(courseBatches.length ? "Select a batch — admission enrols the student into it" : "This course has no batch yet — create a batch first, then convert");
+          if ((parentEmail || parentPhone) && parentName.trim().length < 2) return toast.error("Enter the parent name (needed to create the parent login)");
           if (total <= 0) return toast.error("Enter the total fee");
           convert.mutate(undefined as never);
         }}>
@@ -288,7 +291,7 @@ function ConvertDialog({ enquiry, courses, batches, onClose }: {
                 onChange={(v) => { setCourseId(v); setBatchId(""); const c = courses.find((x) => x.id === v); if (c?.fee) setFeeTotal(String(c.fee)); }}
                 options={courses.map((c) => ({ value: c.id, label: c.fee ? `${c.name} · ${inr(c.fee)}` : c.name }))} />
             </Field>
-            <Field label="Batch (optional)">
+            <Field label="Batch">
               <SelectField value={batchId} onChange={setBatchId} placeholder="Select batch"
                 options={courseBatches.map((b) => ({ value: b.id, label: b.name }))} />
             </Field>
@@ -300,7 +303,7 @@ function ConvertDialog({ enquiry, courses, batches, onClose }: {
           </div>
           <div className="grid gap-4 sm:grid-cols-3">
             <Field label="Parent name (optional)"><Input value={parentName} onChange={(e) => setParentName(e.target.value)} /></Field>
-            <Field label="Parent email (optional)"><Input type="email" value={parentEmail} onChange={(e) => setParentEmail(e.target.value)} /></Field>
+            <Field label="Parent email (optional — blank = generated login ID)"><Input type="email" value={parentEmail} onChange={(e) => setParentEmail(e.target.value)} /></Field>
             <Field label="Parent phone (optional)"><Input value={parentPhone} onChange={(e) => setParentPhone(e.target.value)} inputMode="tel" /></Field>
           </div>
           <Field label="First instalment due"><Input type="date" value={firstDue} onChange={(e) => setFirstDue(e.target.value)} /></Field>

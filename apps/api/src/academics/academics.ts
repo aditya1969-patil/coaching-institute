@@ -11,6 +11,7 @@ import { BatchMode, Role } from '@coaching/shared';
 import { PrismaService } from '../prisma/prisma.service';
 import { CurrentUser, RequestUser, Roles, Tenant, TenantContext } from '../common/decorators';
 import { visibleStudentIds } from '../common/scope';
+import { overlaps } from '../common/helpers';
 import { RealtimeService } from '../core/realtime.gateway';
 import { AuditService } from '../core/notifications.service';
 
@@ -252,6 +253,45 @@ export class AcademicsService {
     return { message: 'Chapter deleted' };
   }
 
+  /**
+   * Generate timetable slots from a batch's days/time/teacher/room for any
+   * day that has no slot yet (PR6 item 6: batch days and timetable were
+   * disconnected, so a Tue/Thu/Sat batch could have no Saturday slot).
+   * Existing slots (subject classes etc.) are never touched; a generated
+   * slot that would clash on teacher/room is skipped and reported as a
+   * warning instead of silently double-booking.
+   */
+  private async syncBatchTimetable(tx: any, t: TenantContext, batch: any): Promise<string[]> {
+    const warnings: string[] = [];
+    const days: number[] = Array.isArray(batch.days) ? batch.days : [];
+    if (!days.length || !batch.startTime || !batch.endTime) return warnings;
+    const existing = await tx.timetableEntry.findMany({
+      where: { instituteId: t.instituteId, dayOfWeek: { in: days } },
+    });
+    for (const day of days) {
+      if (existing.some((e: any) => e.batchId === batch.id && e.dayOfWeek === day)) continue;
+      const clash = existing.find((e: any) =>
+        e.dayOfWeek === day && overlaps(batch.startTime, batch.endTime, e.startTime, e.endTime) &&
+        ((batch.teacherId && e.teacherId === batch.teacherId) ||
+          (batch.room && e.room && e.room.toLowerCase() === String(batch.room).toLowerCase())));
+      if (clash) {
+        warnings.push(
+          `No timetable slot generated for ${['Sunday','Monday','Tuesday','Wednesday','Thursday','Friday','Saturday'][day]}: teacher/room already booked ${clash.startTime}–${clash.endTime}. Add the slot manually from Timetable.`,
+        );
+        continue;
+      }
+      const created = await tx.timetableEntry.create({
+        data: {
+          instituteId: t.instituteId, batchId: batch.id, subjectId: null,
+          teacherId: batch.teacherId || null, room: batch.room || null,
+          dayOfWeek: day, startTime: batch.startTime, endTime: batch.endTime,
+        },
+      });
+      existing.push(created);
+    }
+    return warnings;
+  }
+
   // Batches
   async batches(t: TenantContext, limit?: string, offset?: string) {
     const rows = await this.prisma.batch.findMany({
@@ -271,14 +311,21 @@ export class AcademicsService {
     await this.assertTeacher(t, dto.teacherId);
     this.assertBatchTimes(dto);
     const { version: _v, ...data } = dto;
-    const b = await this.prisma.batch.create({
-      data: {
-        instituteId: t.instituteId, ...data, name: dto.name, courseId: dto.courseId,
-        teacherId: dto.teacherId || null, days: (dto.days ?? []) as any,
-      },
+    const { b, timetableWarnings } = await this.prisma.$transaction(async (tx) => {
+      const created = await tx.batch.create({
+        data: {
+          instituteId: t.instituteId, ...data, name: dto.name!, courseId: dto.courseId!,
+          teacherId: dto.teacherId || null, days: (dto.days ?? []) as any,
+        },
+      });
+      const warnings = await this.syncBatchTimetable(tx, t, created);
+      return { b: created, timetableWarnings: warnings };
     });
     this.changed(t, 'batches', 'created', b.id, u);
-    return b;
+    if (timetableWarnings.length < (dto.days?.length ?? 0)) {
+      this.realtime.changed(t.instituteId, 'timetable', 'created', b.id);
+    }
+    return { ...b, timetableWarnings };
   }
   async getBatch(t: TenantContext, user: RequestUser, id: string) {
     const b = await this.own('batch', t, id, { course: true, enrollments: true });
@@ -310,19 +357,25 @@ export class AcademicsService {
     if (version !== undefined && version !== existing.version) {
       throw new ConflictException('This batch was changed by someone else. Reload and try again.');
     }
-    const res = await this.prisma.batch.updateMany({
-      where: { id, instituteId: t.instituteId, version: existing.version },
-      data: {
-        ...data,
-        ...(dto.teacherId !== undefined ? { teacherId: dto.teacherId || null } : {}),
-        ...(dto.days !== undefined ? { days: dto.days as any } : {}),
-        version: { increment: 1 },
-      },
+    const { b, timetableWarnings } = await this.prisma.$transaction(async (tx) => {
+      const res = await tx.batch.updateMany({
+        where: { id, instituteId: t.instituteId, version: existing.version },
+        data: {
+          ...data,
+          ...(dto.teacherId !== undefined ? { teacherId: dto.teacherId || null } : {}),
+          ...(dto.days !== undefined ? { days: dto.days as any } : {}),
+          version: { increment: 1 },
+        },
+      });
+      if (res.count === 0) throw new ConflictException('This batch was changed by someone else. Reload and try again.');
+      const updated = await tx.batch.findFirst({ where: { id, instituteId: t.instituteId } });
+      // Fill in slots for newly added days; existing slots stay untouched.
+      const warnings = await this.syncBatchTimetable(tx, t, updated);
+      return { b: updated, timetableWarnings: warnings };
     });
-    if (res.count === 0) throw new ConflictException('This batch was changed by someone else. Reload and try again.');
-    const b = await this.own('batch', t, id);
     this.changed(t, 'batches', 'updated', id, u);
-    return b;
+    this.realtime.changed(t.instituteId, 'timetable', 'updated', id);
+    return { ...b, timetableWarnings };
   }
   async deleteBatch(t: TenantContext, u: RequestUser, id: string) {
     await this.own('batch', t, id);
